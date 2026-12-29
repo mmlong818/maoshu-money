@@ -79,8 +79,10 @@ jobs:
       - name: Shared quota observer tests
         run: node --test tests/test_doubaowork_quota_js.cjs
 
+  # 依赖上游 v1.0.47/v1.0.48 历史标签的 macOS Keychain 升级测试；maoshu-money 仅发布 Windows 版，默认跳过。
   keychain-compatibility:
     name: Keychain upgrade (${{ matrix.os }})
+    if: github.repository == 'cclank/tokei'
     strategy:
       fail-fast: false
       matrix:
@@ -112,7 +114,7 @@ jobs:
 
   app:
     name: App installer (windows-latest)
-    needs: [collector, full-suite, keychain-compatibility]
+    needs: [collector, full-suite]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
