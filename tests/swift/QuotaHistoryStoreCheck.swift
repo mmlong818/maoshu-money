@@ -27,6 +27,9 @@ struct QuotaHistoryStoreCheck {
             ),
             at: base
         )
+        let originalSnapshot = store.snapshot
+        _ = originalSnapshot.fullSummary(tool: .codex, window: nil)
+        _ = originalSnapshot.projection(since: base, tool: .codex, window: nil)
         try expect(store.points.count == 1, "first capture should create one point")
         try expect(store.points[0].claudeActivity.isEmpty, "first capture should establish a baseline")
 
@@ -36,11 +39,18 @@ struct QuotaHistoryStoreCheck {
                 claudeWeekRemaining: 60.5,
                 claudeFableWeekRemaining: 16.5,
                 codexWeekRemaining: 48.5,
+                codexReadingAt: 1800000025,
+                codexWeekResetAt: 1800600000,
                 claudeModelTotals: ["claude-opus": 130],
                 codexModelTotals: ["gpt-5": 225]
             ),
             at: base.addingTimeInterval(30)
         )
+        try expect(store.points[0].codexReadingAt == 1800000025 && store.points[0].codexWeekResetAt == 1800600000,
+                   "the timestamp and deadline follow the same-minute weekly reading")
+        try expect(originalSnapshot !== store.snapshot, "a same-minute edit must replace cached chart inputs")
+        try expect(store.snapshot.projection(since: base, tool: .codex, window: nil).latestValues["周"] == 48.5,
+                   "the updated projection must show the corrected reading")
         try expect(store.points.count == 1, "captures in one minute should merge")
         try expect(store.points[0].claudeFiveHourRemaining == 80.5, "same-minute quota should use latest value")
         try expect(store.points[0].claudeFableWeekRemaining == 16.5, "Fable quota should use latest value")
@@ -86,6 +96,7 @@ struct QuotaHistoryStoreCheck {
             QuotaModelActivity(model: "claude-opus", tokenDelta: 20),
         ], "a transient empty scan should not reset the activity baseline")
 
+        store.flushPendingWrites()
         let reloaded = QuotaHistoryStore(fileURL: fileURL)
         try expect(reloaded.points == store.points, "history should survive a reload")
 
@@ -99,11 +110,76 @@ struct QuotaHistoryStoreCheck {
             at: base.addingTimeInterval(8 * 24 * 60 * 60)
         )
         try expect(reloaded.points.count == 1, "points outside retention should be pruned")
+        reloaded.flushPendingWrites()
+
+        let rollback = QuotaHistoryStore(fileURL: directory.appendingPathComponent("clock-history.json"))
+        for (offset, value) in [(0, 90.0), (120, 70.0), (60, 80.0), (0, 85.0)] {
+            rollback.record(QuotaCapture(codexWeekRemaining: value), at: base.addingTimeInterval(Double(offset)))
+        }
+        try expect(rollback.points.map(\.codexWeekRemaining) == [85, 80, 70],
+                   "backward clock changes should update or insert the matching minute")
+        try expect(rollback.points(since: base.addingTimeInterval(61)).count == 1,
+                   "a range starting between samples should include just the later sample")
+        rollback.flushPendingWrites()
 
         try checkProjection()
         try checkRecovery()
         try checkDailyConsumption()
+        try checkAntigravity(base: base, directory: directory)
         print("quota history store checks passed")
+    }
+
+    private static func checkAntigravity(base: Date, directory: URL) throws {
+        let file = directory.appendingPathComponent("antigravity-history.json")
+        let legacy = """
+        {"version":1,"points":[{"timestamp":1800000000,"claudeWeekRemaining":74,"claudeActivity":[],"codexActivity":[],"antigravityRemaining":{"antigravity-gemini-5h":0}}],
+         "lastClaudeModelTotals":{},"lastCodexModelTotals":{},"hasClaudeBaseline":false,"hasCodexBaseline":false}
+        """
+        try Data(legacy.utf8).write(to: file)
+        let store = QuotaHistoryStore(fileURL: file)
+        try expect(store.points.count == 1, "existing history with old quota windows must load")
+        let gemini = AntigravityHistoryWindow.geminiWeek.rawValue
+        let fiveHour = "antigravity-gemini-5h"
+        let thirdParty = AntigravityHistoryWindow.thirdPartyWeek.rawValue
+        let argon = AntigravityHistoryWindow.argonWeek.rawValue
+        store.record(QuotaCapture(antigravityRemaining: [gemini: 99, thirdParty: 100, argon: 99]), at: base)
+        store.record(QuotaCapture(antigravityRemaining: [gemini: 95, thirdParty: -1, "invalid": .nan]),
+                     at: base.addingTimeInterval(30))
+        try expect(store.points.count == 1, "Antigravity updates aggregate by minute")
+        try expect(store.points[0].claudeWeekRemaining == 74, "adding Antigravity preserves Claude history")
+        try expect(store.points[0].antigravityRemaining?[gemini] == 95, "latest same-minute reading wins")
+        try expect(store.points[0].antigravityRemaining?[thirdParty] == 100, "invalid partial reading cannot replace a valid value")
+        try expect(store.points[0].antigravityRemaining?[fiveHour] == 0, "previously stored history is retained")
+        try expect(AntigravityHistoryWindow.allCases.allSatisfy { $0.rawValue.hasSuffix("-weekly") },
+                   "Antigravity history only offers weekly quotas")
+
+        store.record(QuotaCapture(antigravityRemaining: [gemini: 90, thirdParty: 99, argon: 80]),
+                     at: base.addingTimeInterval(60))
+        store.record(QuotaCapture(), at: base.addingTimeInterval(120))
+        try expect(store.points.count == 2, "missing quotas do not create fabricated samples")
+        try expect(store.points[1].antigravityRemaining?[fiveHour] == nil, "missing windows stay unknown")
+        let projection = QuotaHistoryProjection(points: store.points, tool: .antigravity,
+                                                 selectedWindow: AntigravityHistoryWindow.geminiWeek.title)
+        try expect(projection.windowNames == [AntigravityHistoryWindow.geminiWeek.title], "one selected quota pool per curve")
+        try expect(projection.dropEvents.map(\.drop) == [5], "drops are calculated within the same pool")
+        try expect(projection.activityEvents.isEmpty, "do not attribute other tools' tokens to Antigravity")
+        let argonProjection = QuotaHistoryProjection(points: store.points, tool: .antigravity,
+                                                      selectedWindow: AntigravityHistoryWindow.argonWeek.title)
+        try expect(argonProjection.dropEvents.map(\.drop) == [19], "Argon stays separate from shared Gemini quota")
+
+        store.record(QuotaCapture(antigravityRemaining: [gemini: 100, argon: 99]),
+                     at: base.addingTimeInterval(180))
+        let recovery = QuotaHistoryProjection.latestRecovery(from: store.points, tool: .antigravity,
+                                                             selectedWindow: AntigravityHistoryWindow.geminiWeek.title)
+        try expect(recovery?.remaining == 100 && recovery?.previousRemaining == 90, "recovery belongs to selected pool")
+        let daily = QuotaHistoryProjection.dailyConsumption(from: store.points, tool: .antigravity)
+        try expect(daily.first { $0.window == AntigravityHistoryWindow.geminiWeek.title }?.consumed == 5,
+                   "refills do not subtract consumed quota")
+        store.flushPendingWrites()
+        let reloaded = QuotaHistoryStore(fileURL: file)
+        try expect(reloaded.points == store.points, "Antigravity and legacy history survive reload together")
+        let encoded = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+        try expect(encoded["version"] as? Int == 1, "compatible extension keeps history schema version")
     }
 
     private static func checkRecovery() throws {
@@ -123,9 +199,10 @@ struct QuotaHistoryStoreCheck {
                    "recovery must preserve zero and the full-quota reading")
         try expect(projection.changeEvents.count == 4 && projection.dropEvents.count == 3,
                    "recent changes must include the recovery and subsequent usage")
-        try expect(projection.markerData.contains { $0.id == recovery.id && $0.activity.isEmpty },
+        try expect(projection.chartSeries.flatMap(\.markers).filter { $0.kind == .recovery }.flatMap(\.data)
+            .contains { $0.id == recovery.id && $0.activity.isEmpty },
                    "a recovery needs a chart marker even without token activity")
-        try expect(projection.lineData.contains { $0.remaining == 100 },
+        try expect(projection.chartSeries.flatMap(\.line).contains { $0.remaining == 100 },
                    "line compaction must retain the recovery to 100")
 
         let now = Date(timeIntervalSince1970: TimeInterval(base + 26 * 3600))
@@ -157,6 +234,7 @@ struct QuotaHistoryStoreCheck {
         let store = QuotaHistoryStore(fileURL: url)
         store.record(QuotaCapture(codexWeekRemaining: 0), at: Date(timeIntervalSince1970: TimeInterval(base)))
         store.record(QuotaCapture(codexWeekRemaining: 100), at: Date(timeIntervalSince1970: TimeInterval(base + 60)))
+        store.flushPendingWrites()
         let reloaded = QuotaHistoryStore(fileURL: url)
         try expect(reloaded.points.map(\.codexWeekRemaining) == [0, 100],
                    "a recorded reset must survive a store reload without treating zero as missing")
@@ -197,9 +275,11 @@ struct QuotaHistoryStoreCheck {
         let projection = QuotaHistoryProjection(points: points, tool: .claude)
 
         try expect(projection.latestValues["5 小时"] == 79, "projection should keep the latest value")
-        try expect(projection.latestDatumIDs.count == 3, "each series should have one latest marker")
-        try expect(projection.lineData.count == 12, "flat plateaus should compact to transition edges")
-        try expect(projection.markerData.count == 6, "activity and latest markers should be preserved")
+        let groups = projection.chartSeries.flatMap(\.markers)
+        let markers = groups.flatMap(\.data)
+        try expect(groups.filter { $0.kind == .latest }.flatMap(\.data).count == 3, "each series should have one latest marker")
+        try expect(projection.chartSeries.flatMap(\.line).count == 12, "flat plateaus should compact to transition edges")
+        try expect(markers.count == 6, "activity and latest markers should be preserved")
         try expect(projection.dropEvents.count == 3, "drops should be detected for every Claude window")
         try expect(projection.activityEvents.count == 2, "detailed model activity should remain visible")
         try expect(projection.hoverSamples.count == 6, "every sampled minute should remain hoverable")
@@ -213,7 +293,7 @@ struct QuotaHistoryStoreCheck {
         try expect(nearest?.activity.map(\.model) == ["Claude Fable", "Claude Opus"],
                    "hover should retain activity for the selected minute")
 
-        let fableMarker = projection.markerData.first {
+        let fableMarker = markers.first {
             $0.window == "周 · Fable" && !$0.activity.isEmpty
         }
         try expect(

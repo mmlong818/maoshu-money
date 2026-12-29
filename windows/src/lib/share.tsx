@@ -16,10 +16,12 @@ import {
 import { createElement } from "react";
 import { fill, fs, rgba, T, Theme, type RGB } from "../ui/theme";
 import * as Fmt from "./fmt";
+import { canvasPNG, writePNG } from "./clipboard";
+import { doubaoWorkActivityLabel, doubaoWorkHasActivity, doubaoWorkQuota, doubaoWorkQuotaNotice, doubaoWorkQuotaRows, doubaoWorkRange, doubaoWorkSourceCaption } from "./doubaowork";
 import { L } from "./i18n";
 import { getPref } from "./prefs";
 import { rangeLabel } from "./store";
-import { getRange, totalTokens, type RangeKey, type Ranges, type TokenUsageRange, type Usage } from "./types";
+import { getRange, hasRecordedCost, totalTokens, type RangeKey, type Ranges, type TokenUsageRange, type Usage } from "./types";
 
 // ---------------------------------------------------------------------------
 // 显示开关（UsageToolVisibility）：字段 → 偏好里的 show* 键，缺省都是开。
@@ -33,6 +35,7 @@ const VISIBILITY_KEYS = {
   zai: "showZai",
   grok: "showGrok",
   grokBot: "showGrokBot",
+  doubaoWork: "showDoubaoWork",
   qoder: "showQoderIde",
   qoderwork: "showQoderWork",
   qodercli: "showQoderCli",
@@ -40,6 +43,7 @@ const VISIBILITY_KEYS = {
   hermes: "showHermes",
   zcode: "showZcode",
   mimocode: "showMimoCode",
+  deveco: "showDevEcoCode",
   openclaw: "showOpenClaw",
   pi: "showPi",
   primeAgent: "showPrimeAgent",
@@ -52,6 +56,8 @@ const VISIBILITY_KEYS = {
   kimicode: "showKimiCode",
   musecode: "showMuseCode",
   cmdcode: "showCmdCode",
+  reasonix: "showReasonix",
+  trae_cli: "showTraeCLI",
   copilot: "showCopilot",
   devin: "showDevin",
   minimax: "showMiniMax",
@@ -91,6 +97,10 @@ export interface ShareLine {
   /** 缓存命中率 0–100。 */
   hit?: number | null;
   extra?: string | null;
+  activityLabel?: string | null;
+  sourceCaption?: string | null;
+  quotaHeadline?: { value: string; caption: string } | null;
+  quotaCells?: { title: string; value: string; detail: string | null }[];
 }
 
 export interface ShareTotals {
@@ -115,7 +125,8 @@ function isEmptyLine(line: ShareLine): boolean {
     (line.calls ?? 0) <= 0 &&
     (line.cost ?? 0) <= 0 &&
     parts <= 0 &&
-    !line.extra
+    !line.extra &&
+    line.activityLabel == null && line.quotaHeadline == null
   );
 }
 
@@ -190,6 +201,7 @@ interface GrokShareRange {
   in?: number;
   out?: number;
   cr?: number;
+  cw?: number;
   reason?: number;
   cost?: number;
   usage_available?: boolean;
@@ -247,7 +259,7 @@ function tokenToolLine(
   { includesCost = true, includesCredits = false, reasonIncludedInOutput = false } = {},
 ): ShareLine {
   const outputOnly = id === "copilot";
-  includesCost = includesCost && !outputOnly;
+  includesCost = includesCost && !outputOnly && (id !== "deveco" || hasRecordedCost(r));
   const total = outputOnly ? n(r.out) + n(r.reason) : n(r.in) + n(r.out) + n(r.cr) + n(r.cw) + (reasonIncludedInOutput ? 0 : n(r.reason));
   return {
     id,
@@ -256,7 +268,7 @@ function tokenToolLine(
     cost: includesCost ? n(r.cost) : null,
     tokens: total,
     sessions: n(r.sessions),
-    calls: null,
+    calls: id === "kimicode" || id === "reasonix" ? positive(r.requests) : null,
     input: outputOnly ? null : n(r.in),
     output: n(r.out),
     cacheRead: outputOnly ? null : n(r.cr),
@@ -356,7 +368,7 @@ export function shareToolLines(usage: Usage, range: RangeKey, visibility: Record
     const hasComponents = n(r.in) + n(r.out) + n(r.cr) + n(r.cw) + n(r.reason) > 0;
     push({
       id: "cursor",
-      name: "Cursor",
+      name: L("Grok Build 账号"),
       cost_cny: positive(r.cost_cny),
       cost: positive(r.cost),
       tokens: total > 0 ? total : null,
@@ -396,17 +408,18 @@ export function shareToolLines(usage: Usage, range: RangeKey, visibility: Record
   if (visible("grok")) {
     const r = rangeOf<GrokShareRange>(usage, "grok", range);
     const available = r.usage_available === true;
+    const components = n(r.in) + n(r.out) + n(r.cr) + n(r.cw) + n(r.reason);
     push({
       id: "grok",
-      name: "Grok",
+      name: "Grok Build CLI",
       cost: positive(r.cost),
-      tokens: available ? n(r.in) + n(r.out) + n(r.cr) + n(r.reason) : n(r.tokens),
+      tokens: available ? (components || n(r.tokens)) : null,
       sessions: Math.max(n(r.sessions), n(r.usage_sessions)),
       calls: positive(r.usage_calls),
       input: available ? n(r.in) : null,
       output: available ? n(r.out) : null,
       cacheRead: available ? n(r.cr) : null,
-      cacheWrite: null,
+      cacheWrite: available ? positive(r.cw) : null,
       reason: available ? positive(r.reason) : null,
       hit: available ? positive(r.hit) : null,
     });
@@ -432,6 +445,20 @@ export function shareToolLines(usage: Usage, range: RangeKey, visibility: Record
       reason: positive(account.reason),
       hit: positive(account.hit),
       extra: n(r.turns) > 0 ? L("%@ 条消息", n(r.turns)) : null,
+    });
+  }
+  if (visible("doubaoWork") && (doubaoWorkHasActivity(usage.doubaowork) || (doubaoWorkQuota(usage.doubaowork)?.windows.length ?? 0) > 0)) {
+    const hasWindows = (doubaoWorkQuota(usage.doubaowork)?.windows.length ?? 0) > 0;
+    const [current, week] = doubaoWorkQuotaRows(usage.doubaowork);
+    const notice = doubaoWorkQuotaNotice(usage.doubaowork);
+    push({
+      id: "doubaowork",
+      name: "Doubao Work",
+      sessions: doubaoWorkRange(usage.doubaowork, range).sessions,
+      activityLabel: doubaoWorkActivityLabel(range),
+      sourceCaption: [notice, current.detail && `${current.title} · ${current.detail}`, week.detail && `${week.title} · ${week.detail}`, doubaoWorkSourceCaption(usage.doubaowork)].filter(Boolean).join(" · "),
+      quotaHeadline: hasWindows ? { value: current.value, caption: current.caption } : null,
+      quotaCells: hasWindows ? [{ title: week.caption, value: week.value, detail: week.detail }] : undefined,
     });
   }
   if (visible("qoder")) {
@@ -489,6 +516,7 @@ export function shareToolLines(usage: Usage, range: RangeKey, visibility: Record
   }
   tokenTool("zcode", "zcode", "zcode", "ZCode");
   tokenTool("mimocode", "mimocode", "mimocode", "MiMoCode");
+  tokenTool("deveco", "deveco", "deveco", "DevEco Code");
   if (visible("openclaw")) {
     const r = rangeOf<OpenClawShareRange>(usage, "openclaw", range);
     push({
@@ -518,6 +546,8 @@ export function shareToolLines(usage: Usage, range: RangeKey, visibility: Record
   tokenTool("kimicode", "kimicode", "kimicode", "Kimi Code", { includesCost: false });
   tokenTool("musecode", "musecode", "musecode", "Muse Code", { reasonIncludedInOutput: true });
   tokenTool("cmdcode", "cmdcode", "cmdcode", "Command Code");
+  tokenTool("reasonix", "reasonix", "reasonix", "Reasonix");
+  tokenTool("trae_cli", "trae_cli", "trae_cli", "TRAE Code CLI");
   tokenTool("copilot", "copilot", "copilot", "GitHub Copilot", { includesCredits: true });
   tokenTool("devin", "devin", "devin", "Devin");
   tokenTool("minimax", "minimax", "minimax", "MiniMax Code");
@@ -540,7 +570,9 @@ const TINTS: Record<string, RGB> = {
   Cursor: Theme.cursor,
   "z.ai": Theme.zai,
   Grok: Theme.grok,
+  "Grok Build CLI": Theme.grok,
   "Grok Bot": Theme.grokBot,
+  "Doubao Work": Theme.doubaoWork,
   "Qoder Desktop": Theme.qoder,
   QoderWork: Theme.qoderwork,
   "Qoder CLI": Theme.qodercli,
@@ -548,6 +580,7 @@ const TINTS: Record<string, RGB> = {
   Hermes: Theme.hermes,
   ZCode: Theme.zcode,
   MiMoCode: Theme.mimocode,
+  "DevEco Code": Theme.deveco,
   OpenClaw: Theme.openclaw,
   Pi: Theme.pi,
   WorkBuddy: Theme.workbuddy,
@@ -558,6 +591,8 @@ const TINTS: Record<string, RGB> = {
   "Kimi Code": Theme.kimicode,
   "Muse Code": Theme.musecode,
   "Command Code": Theme.cmdcode,
+  "Reasonix": Theme.reasonix,
+  "TRAE Code CLI": Theme.traeCLI,
   "GitHub Copilot": Theme.copilot,
   "Prime Agent": Theme.primeAgent,
   "DeepSeek Harness": Theme.deepseekHarness,
@@ -566,7 +601,7 @@ const TINTS: Record<string, RGB> = {
 };
 
 /** 未知名字退回 tTertiary 那样的灰。 */
-const tintFor = (name: string): RGB => TINTS[name] ?? [0.58, 0.58, 0.6];
+const tintFor = (name: string): RGB => name === L("Grok Build 账号") ? Theme.cursor : TINTS[name] ?? [0.58, 0.58, 0.6];
 
 const darker = (c: RGB): RGB => [c[0] * 0.85, c[1] * 0.85, c[2] * 0.85];
 
@@ -863,9 +898,10 @@ function drawShareHeader(
 }
 
 export function shareLineCells(line: ShareLine, tint: RGB): Cell[] {
+  if (line.quotaCells) return line.quotaCells.map(row => metricCell("timer", row.title, row.value, tint));
   const cells: Cell[] = [];
-  if (line.cost != null && (line.cost > 0 || (line.cost_cny ?? 0) > 0)) {
-    cells.push(metricCell("dollarsign.circle", L("≈成本"), Fmt.nativeMoney(line.cost, line.cost_cny), tint));
+  if (line.cost != null && (line.id === "deveco" || line.cost > 0 || (line.cost_cny ?? 0) > 0)) {
+    cells.push(metricCell("dollarsign.circle", line.id === "deveco" ? L("已记录费用") : L("≈成本"), Fmt.nativeMoney(line.cost, line.cost_cny), tint));
   }
   if ((line.hit ?? 0) > 0) cells.push({ kind: "ring", value: line.hit ?? 0, label: "Cache Hit", tint });
   if ((line.input ?? 0) > 0) cells.push(metricCell("arrow.down", L("输入"), Fmt.human(line.input ?? 0), tint));
@@ -882,9 +918,34 @@ export function shareLineCells(line: ShareLine, tint: RGB): Cell[] {
 
 /** The same headline drives both measured height and rendered text. */
 export function shareLineHeadline(line: ShareLine, periodLabel: string): { value: string; caption: string } | null {
+  if (line.quotaHeadline) return line.quotaHeadline;
+  if (line.activityLabel != null) return { value: Fmt.human(line.sessions ?? 0), caption: line.activityLabel };
   if ((line.tokens ?? 0) > 0) return { value: Fmt.human(line.tokens ?? 0), caption: line.id === "copilot" ? L("仅输出") : L("%@ 总量", periodLabel) };
   if ((line.calls ?? 0) > 0) return { value: Fmt.human(line.calls ?? 0), caption: L("%@ 响应", periodLabel) };
   return null;
+}
+
+function wrapCaption(text: string, width: number, fonts: Fonts): string[] {
+  const context = document.createElement("canvas").getContext("2d");
+  if (!context) return [text];
+  context.font = fontSpec(fs(8.5), 400, fonts.sans);
+  const lines: string[] = [];
+  let line = "";
+  for (const char of text) {
+    if (line && context.measureText(line + char).width > width) {
+      const space = line.lastIndexOf(" ");
+      if (space > 0) {
+        lines.push(line.slice(0, space));
+        line = line.slice(space + 1);
+      } else {
+        lines.push(line);
+        line = "";
+      }
+    }
+    line += char;
+  }
+  if (line.trim()) lines.push(line.trim());
+  return lines;
 }
 
 /** 一个工具的卡片（nativeToolCard）：色点 + 名称 + 会话数、总量、指标格。 */
@@ -909,6 +970,9 @@ function drawToolCard(
   let h = pad + headH;
   if (headline) h += 10 + lh(fs(23));
   if (cells.length) h += 10 + drawGrid(null, cells, 0, 0, inner, 8, f);
+  const captionLines = line.sourceCaption ? wrapCaption(line.sourceCaption, inner, f) : [];
+  const captionSize = fs(8.5);
+  if (captionLines.length) h += 10 + captionLines.length * lh(captionSize);
   h += pad;
   if (!ctx) return h;
 
@@ -944,7 +1008,14 @@ function drawToolCard(
   }
   if (cells.length) {
     cy += 10;
-    drawGrid(ctx, cells, left, cy, inner, 8, f);
+    cy += drawGrid(ctx, cells, left, cy, inner, 8, f);
+  }
+  if (captionLines.length) {
+    cy += 10;
+    for (const text of captionLines) {
+      drawText(ctx, text, left, cy + lh(captionSize) / 2, fontSpec(captionSize, 400, f.sans), T.tertiary);
+      cy += lh(captionSize);
+    }
   }
   return h;
 }
@@ -1030,9 +1101,7 @@ async function renderPNG(width: number, layout: Layout): Promise<Blob> {
   ctx.scale(SCALE, SCALE);
   drawBackground(ctx, width, height);
   layout(ctx, f);
-  return new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error("toBlob failed"))), "image/png");
-  });
+  return canvasPNG(canvas);
 }
 
 /** 总览图（UsageShareOverviewView）：每个工具一张紧凑卡片，底下合计明细。 */
@@ -1077,35 +1146,6 @@ function toolLayout(line: ShareLine, range: RangeKey, updatedLine: string | null
     y += drawFooter(ctx, updatedLine, pad, y, inner, f);
     return y + pad;
   };
-}
-
-/**
- * 写进剪贴板。ClipboardItem 直接收 Promise：在点击的同一拍里调用 clipboard.write，
- * 不会因为画图耗时丢掉用户手势；不支持 Promise 的环境再等图画完重写一次。
- */
-async function writePNG(render: () => Promise<Blob>): Promise<boolean> {
-  if (typeof ClipboardItem === "undefined" || !navigator.clipboard?.write) return false;
-  let blob: Promise<Blob>;
-  try {
-    blob = render();
-  } catch (err) {
-    console.error(err);
-    return false;
-  }
-  blob.catch(() => undefined);
-  try {
-    await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
-    return true;
-  } catch {
-    try {
-      const resolved = await blob;
-      await navigator.clipboard.write([new ClipboardItem({ "image/png": resolved })]);
-      return true;
-    } catch (err) {
-      console.error(err);
-      return false;
-    }
-  }
 }
 
 /** 总览图的 PNG（不写剪贴板）。 */

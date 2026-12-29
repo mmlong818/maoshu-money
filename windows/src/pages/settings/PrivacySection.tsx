@@ -3,7 +3,7 @@ import { call, inTauri } from "../../lib/collector";
 import { L } from "../../lib/i18n";
 import { updateTokeiConfig } from "../../lib/native";
 import { getPref, setPref, usePrefsVersion } from "../../lib/prefs";
-import { useUsageStore } from "../../lib/store";
+import { useRefreshUsage } from "../../lib/store";
 import { ThinDivider } from "../../ui/kit";
 import { PRIVACY_CONFIG_KEYS } from "./collectorConfig";
 import { ActionButton, Note, SettingsSection, ToggleRow } from "./controls";
@@ -18,7 +18,7 @@ function authorizationText(status: string): string {
 }
 
 export function PrivacySection() {
-  const { refresh } = useUsageStore();
+  const refresh = useRefreshUsage();
   usePrefsVersion();
   const enabled = getPref("grokBotQuotaEnabled", false);
   const [saving, setSaving] = useState<string | null>(null);
@@ -103,6 +103,9 @@ export function PrivacySection() {
       <ThinDivider />
       {row(L("千问办公额度查询"), "qwenWorkQuotaEnabled")}
       <Note>{L("默认关闭。开启后，猫叔 仅连接千问办公桌面端在本机 127.0.0.1 提供的受保护接口；千问办公可能随之向官方服务刷新额度。猫叔 不读取或保存登录凭据，需保持千问办公已登录并运行。")}</Note>
+      <ThinDivider />
+      {row(L("OpenCode Go / Go Plus 额度查询"), "openCodeGoQuotaEnabled")}
+      <Note>{L("开启后自动使用 OpenCode 的登录态或已配置的 Go 密钥查询额度。")}</Note>
       {error && <Note>{error}</Note>}
     </SettingsSection>
   );

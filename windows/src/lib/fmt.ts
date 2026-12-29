@@ -5,10 +5,11 @@ const pad = (n: number) => String(n).padStart(2, "0");
 
 export function human(n: number): string {
   const v = Number(n) || 0;
-  // 中文按「万 / 亿」进位；其他语言用国际通行的 K / M / B。
+  // 中文按「万 / 亿」进位（繁體用「萬 / 億」）；其他语言用国际通行的 K / M / B。
   if (isChinese()) {
-    if (v >= 100_000_000) return `${yi(v / 100_000_000)}亿`; // l10n-ignore
-    if (v >= 10_000) return `${yi(v / 10_000)}万`; // l10n-ignore
+    const simp = currentLanguage() === "zh";
+    if (v >= 100_000_000) return `${yi(v / 100_000_000)}${simp ? "亿" : "億"}`; // l10n-ignore
+    if (v >= 10_000) return `${yi(v / 10_000)}${simp ? "万" : "萬"}`; // l10n-ignore
     return v.toFixed(0);
   }
   if (v >= 1_000_000_000) return `${(v / 1_000_000_000).toFixed(1)}B`;
@@ -88,8 +89,9 @@ export function countdown(epoch?: number | null): string {
 }
 
 /** 输出速度：两位数以上取整（98 tok/s），以下留一位小数（6.2 tok/s）。 */
-export function tps(value: number): string {
-  return value >= 10 ? `${value.toFixed(0)} tok/s` : `${value.toFixed(1)} tok/s`;
+export function tps(value: number, estimated = false): string {
+  const speed = value >= 10 ? `${value.toFixed(0)} tok/s` : `${value.toFixed(1)} tok/s`;
+  return estimated ? `≈ ${speed}` : speed;
 }
 
 /** 首字延迟这类秒级时长：1.4s、12s。 */
@@ -151,5 +153,12 @@ export function nativeMoney(usd: number, cny?: number | null): string {
 }
 
 export const dollars = (value: number) => `$${(Number(value) || 0).toFixed(2)}`;
+
+// Check the wire label before display localization.
+export const unresolvedRoute = (name: string) =>
+  name === "路由模型未识别" || name?.startsWith("group/"); // l10n-ignore
+
+export const routedCost = (cost: number, unresolved: boolean) =>
+  cost === 0 && unresolved ? "—" : nativeMoney(cost);
 
 export const percent0 = (value: number) => `${Math.round(value)}%`;

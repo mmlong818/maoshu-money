@@ -18,13 +18,17 @@ import {
   UsageEmptyHint,
   VStack,
 } from "../ui/kit";
-import { ModelDisclosure, type ModelRow } from "../ui/models";
+import { ModelDisclosure, UnresolvedRouteNote, type ModelRow } from "../ui/models";
 import { fs, T, Theme } from "../ui/theme";
 import type { CardContext, CardSpec } from "./spec";
 import { quotaState, recentUsageHint } from "./shared";
 import { CycleSpendRow } from "./CycleSpendRow";
 
 export const EMPTY_CLAUDE_RANGE: ClaudeRange = { hit: 0, in: 0, out: 0, cr: 0, cw: 0, cost: 0, models: [], sessions: 0 };
+
+function hasUsage(r: ClaudeRange): boolean {
+  return (r.sessions ?? 0) > 0 || r.in > 0 || r.out > 0 || r.cr > 0 || r.cw > 0;
+}
 
 function ClaudeQuotaStatus({ stat }: { stat: ClaudeStat }) {
   // 读数是一起刷新的：只要还有一个窗口是新的，其余过期的只是窗口翻篇（行上写「已重置」）
@@ -51,6 +55,7 @@ function ClaudeCard({ ctx }: { ctx: CardContext }) {
   const c = ctx.usage.claude;
   const cliQuota = ctx.pref("claudeCLIQuotaEnabled", false);
   const r = getRange(c.ranges, ctx.range, EMPTY_CLAUDE_RANGE);
+  const unresolved = (r.models ?? []).some((m) => Fmt.unresolvedRoute(m.name));
   const sessions = r.sessions ?? 0;
   const state = quotaState([
     [c.q5, c.q5_stale],
@@ -74,6 +79,8 @@ function ClaudeCard({ ctx }: { ctx: CardContext }) {
         tokOut: m.out,
         tokCR: m.cr,
         tokCW: m.cw,
+        webSearches: m.web_searches,
+        webFetches: m.web_fetches,
         perf: modelPerf(r.perf, m.name),
         hasBreakdown: true,
       };
@@ -81,11 +88,11 @@ function ClaudeCard({ ctx }: { ctx: CardContext }) {
   return (
     <VStack>
       <CardHead title="Claude Code" tint={Theme.claude} sessions={sessions} />
-      {sessions > 0 ? (
+      {hasUsage(r) ? (
         <>
           <CostHeadline value={Fmt.human(r.in + r.out + r.cr + r.cw)} caption={L("%@ 总量", ctx.rangeLabel)} />
           <MetricGrid
-            top={[metric("dollarsign.circle", L("≈成本"), Fmt.dollars(r.cost))]}
+            top={[metric("dollarsign.circle", L("≈成本"), Fmt.routedCost(r.cost, unresolved))]}
             hit={r.hit}
             extra={[
               metric("arrow.down", L("输入"), Fmt.human(r.in)),
@@ -96,6 +103,7 @@ function ClaudeCard({ ctx }: { ctx: CardContext }) {
             ]}
             tint={Theme.claude}
           />
+          {unresolved && <UnresolvedRouteNote />}
           {rows.length > 0 && <ModelDisclosure rows={rows} tint={Theme.claude} periodLabel={ctx.rangeLabel} alwaysShowCost />}
         </>
       ) : (
@@ -109,6 +117,11 @@ function ClaudeCard({ ctx }: { ctx: CardContext }) {
             })}
           />
         )
+      )}
+      {c.desktop_recorded_only && (
+        <span style={{ fontSize: fs(9.5), color: T.tertiary }}>
+          {L("Claude Desktop 仅统计本机留有日期和 Token 计数的回复。")}
+        </span>
       )}
       {state !== "unavailable" ? (
         <>
@@ -126,7 +139,7 @@ function ClaudeCard({ ctx }: { ctx: CardContext }) {
           <ClaudeQuotaStatus stat={c} />
         </>
       ) : (
-        sessions > 0 && (
+        hasUsage(r) && (
           <>
             <ThinDivider />
             {ctx.previewing ? <QuotaLoading /> : (
@@ -154,7 +167,7 @@ export const claudeCard: CardSpec = {
   tint: Theme.claude,
   active: ({ usage, range }) => {
     const c = usage.claude;
-    return (getRange(c.ranges, range, EMPTY_CLAUDE_RANGE).sessions ?? 0) > 0 || c.q5 != null || c.q7 != null || c.qf != null;
+    return hasUsage(getRange(c.ranges, range, EMPTY_CLAUDE_RANGE)) || c.q5 != null || c.q7 != null || c.qf != null;
   },
   render: (ctx) => <ClaudeCard ctx={ctx} />,
 };

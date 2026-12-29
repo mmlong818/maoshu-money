@@ -95,20 +95,17 @@ class QoderUsageModelTests(unittest.TestCase):
         self.assertIn("d.cw += s.cw", merge)
         self.assertIn("d.credits += s.credits", merge)
 
-    def test_qoder_cli_exact_tokens_reach_dashboard_and_menu_bar(self):
+    def test_qoder_cli_exact_tokens_reach_dashboard(self):
         dashboard = (ROOT / "Tokei/Sources/Tokei/DashboardView.swift").read_text()
-        self.assertIn("let qodercli = usage.qodercli.ranges.get(key)", dashboard)
-        self.assertIn("+ qodercli.totalTokens", dashboard)
-        self.assertIn("+ qodercliCN.totalTokens", dashboard)
+        breakdown = (ROOT / "Tokei/Sources/Tokei/DashboardTokenBreakdown.swift").read_text()
+        self.assertIn("usage.dashboardTools(key)", dashboard)
+        self.assertIn("let cli = qodercli.ranges.get(key)", breakdown)
+        self.assertIn("let cn = qodercliCN.ranges.get(key)", breakdown)
+        self.assertIn('put("qodercli", cli.in, cli.out, cli.cr, cli.cw)', breakdown)
+        self.assertIn('put("qodercli_cn", cn.in, cn.out, cn.cr, cn.cw)', breakdown)
         self.assertIn('("qodercli", "Qoder CLI", usage.qodercli)', dashboard)
         self.assertIn('("qodercli_cn", "Qoder CN", usage.qodercliCN)', dashboard)
         self.assertIn('case "qodercli_cn": return Theme.qodercliCN', dashboard)
-
-        main = (ROOT / "Tokei/Sources/Tokei/main.swift").read_text()
-        self.assertIn("showQoderCli", main)
-        self.assertIn("u.qodercli.ranges.get(.today)", main)
-        self.assertIn("u.qodercliCN.ranges.get(.today)", main)
-        self.assertIn("total += r.totalTokens", main)
 
 
 if __name__ == "__main__":

@@ -1,14 +1,14 @@
 // 设置页（Mac 版 PanelView.settingsContent）：顶部标题，下面左右两列分块。
-// 左列：显示卡片、Provider 额度、诊断、价格表；右列：界面、额度来源（Mac 的「菜单栏」）、隐私与额度、系统。
+// 左列：显示卡片、Provider 额度、诊断、价格表；右列：界面、托盘显示、隐私与额度、系统。
 // Mac 独有、Windows 上还没有实现的块（版本与更新、久坐提醒、多设备同步、远程采集）不显示。
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { CARDS } from "../cards/registry";
 import type { CardSpec } from "../cards/spec";
 import { call, inTauri } from "../lib/collector";
-import { L, selectedLanguage, setLanguage, type LangSetting } from "../lib/i18n";
-import { autostartEnabled, openExternal, setAutostart } from "../lib/native";
+import { L, LANGUAGE_KEY, selectedLanguage, setLanguage, type LangSetting } from "../lib/i18n";
+import { autostartEnabled, openExternal, setAutostart, updateTokeiConfig } from "../lib/native";
 import { getPref, setPref, usePrefsVersion } from "../lib/prefs";
-import { pushTrayTooltip, useUsageStore } from "../lib/store";
+import { useRefreshUsage, useUsageStore } from "../lib/store";
 import { Icon } from "../ui/Icon";
 import { FONT_SIZE_KEY, fs, rgba, T, Theme } from "../ui/theme";
 import { CARD_CONFIG_KEYS, minimaxKeyStored, writeCollectorFlag } from "./settings/collectorConfig";
@@ -16,15 +16,20 @@ import { PrivacySection } from "./settings/PrivacySection";
 import { Note, Segmented, SettingsSection, StackedValue, TintToggleRow, ToggleGrid, ToggleRow } from "./settings/controls";
 import { DiagnosticsSection, PricingSection } from "./settings/MaintenanceSections";
 import { ProviderQuotaSection } from "./settings/ProviderQuotaSection";
-import { TRAY_QUOTA_SOURCES, trayQuotaEnabled } from "../lib/trayQuota";
+import { DoubaoWorkQuotaSection } from "./settings/DoubaoWorkQuotaSection";
+import { antigravityTraySettings, TRAY_QUOTA_SOURCES, trayQuotaEnabled } from "../lib/trayQuota";
+import type { Usage } from "../lib/types";
+import { MENU_BAR_CONTENT_KEY, TOKEN_PERIOD_KEY, tokenPeriod, TRAY_TOKEN_SOURCES, trayContent, trayTokenEnabled } from "../lib/trayTokens";
 import { normalizeTrayClickAction, openQuickPanel, TRAY_CLICK_KEY, type TrayClickAction } from "../lib/surface";
 
-const GITHUB_URL = "https://github.com/cclank/tokei";
+const GITHUB_URL = "https://github.com/mmlong818/maoshu-money";
 
 /** AppLanguage.allCases 与各自的选项名：各语言用自己的写法，切到任何语言都认得出来。 */
 const LANGUAGE_OPTIONS: { value: LangSetting; label: () => string }[] = [
   { value: "system", label: () => L("跟随系统") },
-  { value: "zh", label: () => "中文" }, // l10n-ignore
+  { value: "zh", label: () => "简体中文" }, // l10n-ignore
+  { value: "zh-Hant", label: () => "繁體中文" }, // l10n-ignore
+  { value: "zh-Hant-HK", label: () => "繁體中文（香港）" }, // l10n-ignore
   { value: "en", label: () => "English" },
   { value: "fr", label: () => "Français" },
   { value: "ja", label: () => "日本語" }, // l10n-ignore
@@ -33,10 +38,10 @@ const LANGUAGE_OPTIONS: { value: LangSetting; label: () => string }[] = [
 
 /** 「显示卡片」的顺序照 Mac 版设置页（与首页卡片顺序在末尾几张上不同）。 */
 const SETTINGS_CARD_ORDER = [
-  "claude", "codex", "gemini", "cursor", "zed", "sub2api", "zai", "grok", "grok-bot",
-  "qoder", "qoderwork", "qodercli", "qodercli_cn", "hermes", "zcode", "mimocode", "openclaw",
+  "claude", "codex", "gemini", "zed", "kiro", "cursor", "grok", "sub2api", "zai", "grok-bot", "doubaowork",
+  "qoder", "qoderwork", "qodercli", "qodercli_cn", "hermes", "zcode", "mimocode", "deveco", "openclaw",
   "pi", "prime_agent", "workbuddy", "workbuddy-ai", "codebuddy", "deepseek_harness", "opencode",
-  "qwencode", "qwenwork", "kimicode", "musecode", "cmdcode", "copilot", "devin", "minimax",
+  "qwencode", "qwenwork", "kimicode", "musecode", "cmdcode", "reasonix", "trae_cli", "copilot", "devin", "minimax",
 ];
 
 /** 设置页上的名字与卡片「未检测到本地数据」里的名字不同的几张。 */
@@ -58,6 +63,9 @@ function settingsCards(): CardSpec[] {
   };
   return [...CARDS].sort((a, b) => rank(a) - rank(b));
 }
+
+const sortedCards = settingsCards();
+const trayKeys = [MENU_BAR_CONTENT_KEY, TOKEN_PERIOD_KEY, ...TRAY_TOKEN_SOURCES.map(s => s.key), ...TRAY_QUOTA_SOURCES.map(s => s.key)];
 
 function GitHubMark({ size }: { size: number }) {
   return (
@@ -86,8 +94,8 @@ function SettingsHeader({ onClose }: { onClose?: () => void }) {
           flex: "none",
           display: "grid",
           placeItems: "center",
-          background: rgba(Theme.claude, 0.16),
-          color: rgba(Theme.claude),
+          background: "rgba(242, 169, 187, 0.16)",
+          color: "#f2a9bb",
         }}
       >
         <Icon name="gearshape.fill" size={fs(13)} strokeWidth={2.4} />
@@ -112,12 +120,28 @@ function SettingsHeader({ onClose }: { onClose?: () => void }) {
   );
 }
 
+function CardVisibilityToggle({ spec, toggle }: { spec: CardSpec; toggle: (spec: CardSpec, enabled: boolean) => void }) {
+  usePrefsVersion([spec.visibleKey]);
+  return <TintToggleRow name={cardLabel(spec)} tint={spec.tint}
+    on={getPref(spec.visibleKey, spec.visibleDefault)} onChange={enabled => toggle(spec, enabled)} />;
+}
+
 /** 显示卡片：开关就是首页卡片的显示偏好，几张卡同时决定采集脚本要不要去查它的额度。 */
 function AgentsSection() {
-  const { refresh } = useUsageStore();
+  const refresh = useRefreshUsage();
+  usePrefsVersion(["showKiro"]);
+  const [kiroError, setKiroError] = useState(false);
   const toggle = (spec: CardSpec, enabled: boolean) => {
-    setPref(spec.visibleKey, enabled);
     const configKey = CARD_CONFIG_KEYS[spec.visibleKey];
+    if (spec.visibleKey === "showKiro") {
+      void updateTokeiConfig({ [configKey]: enabled }).then(() => {
+        setPref(spec.visibleKey, enabled);
+        setKiroError(false);
+        refresh();
+      }, () => setKiroError(true));
+      return;
+    }
+    setPref(spec.visibleKey, enabled);
     if (!configKey) return;
     if (spec.visibleKey === "showQoderIde") {
       void writeCollectorFlag(configKey, enabled);
@@ -133,21 +157,18 @@ function AgentsSection() {
   return (
     <SettingsSection icon="square.grid.2x2" title={L("显示卡片")}>
       <ToggleGrid>
-        {settingsCards().map((spec) => (
-          <TintToggleRow
-            key={spec.id}
-            name={cardLabel(spec)}
-            tint={spec.tint}
-            on={getPref(spec.visibleKey, spec.visibleDefault)}
-            onChange={(enabled) => toggle(spec, enabled)}
-          />
+        {sortedCards.map((spec) => (
+          <CardVisibilityToggle key={spec.id} spec={spec} toggle={toggle} />
         ))}
       </ToggleGrid>
+      {kiroError ? <Note>{L("无法保存 Kiro 设置，请检查本机配置文件。")}</Note> :
+        getPref("showKiro", false) && <Note>{L("通过已登录的 Kiro CLI 查询 /usage，每 10 分钟刷新一次。额度仅在本机显示。")}</Note>}
     </SettingsSection>
   );
 }
 
 function AppearanceSection() {
+  usePrefsVersion([TRAY_CLICK_KEY]);
   const fontSize = getPref<string>(FONT_SIZE_KEY, "small") === "large" ? "large" : "small";
   const trayAction = normalizeTrayClickAction(getPref(TRAY_CLICK_KEY, "quick"));
   const [savingTray, setSavingTray] = useState(false);
@@ -220,29 +241,56 @@ function AppearanceSection() {
 }
 
 /**
- * Mac 的「菜单栏」块。Windows 托盘图标画不了文字，样式、信息量、预览都没有意义，
- * 只保留额度来源开关：它们决定托盘悬停提示里列哪些窗口。
+ * Mac「菜单栏」的对应配置：Windows 通过托盘悬停提示展示额度或 Token，
+ * 共用来源和周期偏好；菜单栏文字样式与信息量仅在 Mac 上提供。
  */
-function TrayQuotaSection() {
-  const { usage } = useUsageStore();
+export function TrayQuotaSection({ usage = null }: { usage?: Usage | null } = {}) {
+  usePrefsVersion(trayKeys);
+  const content = trayContent();
   return (
-    <SettingsSection icon="menubar.rectangle" title={L("额度来源")}>
-      <ToggleGrid>
-        {TRAY_QUOTA_SOURCES.map((source) => (
-          <TintToggleRow
-            key={source.id}
-            name={source.label()}
-            tint={source.tint}
-            on={trayQuotaEnabled(source)}
-            onChange={(enabled) => {
-              setPref(source.key, enabled);
-              if (usage) pushTrayTooltip(usage);
-            }}
-          />
-        ))}
-      </ToggleGrid>
+    <SettingsSection icon="menubar.rectangle" title={L("托盘显示")}>
+      <StackedValue title={L("显示内容")}>
+        <Segmented label={L("显示内容")} value={content} options={[
+          { value: "quota", label: L("额度百分比") },
+          { value: "tokens", label: L("Token 用量") },
+        ]} onChange={value => setPref(MENU_BAR_CONTENT_KEY, value)} />
+      </StackedValue>
+      {content === "tokens" ? <>
+        <StackedValue title={L("用量范围")}>
+          <Segmented label={L("用量范围")} value={tokenPeriod()} options={[
+            { value: "today", label: L("今日") },
+            { value: "cycle", label: L("本周期") },
+          ]} onChange={value => setPref(TOKEN_PERIOD_KEY, value)} />
+        </StackedValue>
+        <StackedValue title={L("用量来源")}>
+          <ToggleGrid>{TRAY_TOKEN_SOURCES.map(source => <TintToggleRow key={source.id}
+            name={source.label} tint={source.tint} on={trayTokenEnabled(source)}
+            onChange={enabled => setPref(source.key, enabled)} />)}</ToggleGrid>
+        </StackedValue>
+        <Note>{L("今日沿用卡片的统计范围。本周期按实际额度重置时间统计：Claude、Codex 为周周期，Grok 为周/月周期。没有匹配的周期记录时显示「—」。")}</Note>
+        {getPref("menuBarTokenAntigravity", false) && <Note>{L("Gemini / Antigravity 的今日用量包含 Gemini CLI；本周期为 Antigravity 各周额度池的本机用量合计。")}</Note>}
+      </> : <>
+        <ToggleGrid>
+          {TRAY_QUOTA_SOURCES.map((source) => (
+            <TintToggleRow key={source.id} name={source.label()} tint={source.tint}
+              on={trayQuotaEnabled(source)} onChange={(enabled) => setPref(source.key, enabled)} />
+          ))}
+        </ToggleGrid>
+        <StackedValue title="Antigravity">
+          {antigravityTraySettings(usage).map((source) => (
+            <TintToggleRow key={source.id} name={source.settingsLabel()} tint={source.tint}
+              on={trayQuotaEnabled(source)} onChange={(enabled) => setPref(source.key, enabled)} />
+          ))}
+        </StackedValue>
+      </>}
+      <Note>{L("Windows 通过托盘悬停提示展示所选数据。")}</Note>
     </SettingsSection>
   );
+}
+
+function LiveTrayQuotaSection() {
+  const { usage } = useUsageStore();
+  return <TrayQuotaSection usage={usage} />;
 }
 
 /** 「登录时启动」= Windows 的开机自启（tauri-plugin-autostart）。 */
@@ -282,9 +330,9 @@ function SystemSection() {
 
 const column = { display: "flex", flexDirection: "column", gap: 11, minWidth: 0 } as const;
 
-export default function SettingsPage({ onClose }: { onClose?: () => void } = {}) {
+export default memo(function SettingsPage({ onClose }: { onClose?: () => void } = {}) {
   // 换语言、字号时整页重算（App 里把这一页缓存成同一个元素，不会顺带重渲染）。
-  usePrefsVersion();
+  usePrefsVersion([LANGUAGE_KEY, FONT_SIZE_KEY]);
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <SettingsHeader onClose={onClose} />
@@ -297,11 +345,12 @@ export default function SettingsPage({ onClose }: { onClose?: () => void } = {})
         </div>
         <div style={column}>
           <AppearanceSection />
-          <TrayQuotaSection />
+          <LiveTrayQuotaSection />
           <PrivacySection />
+          <DoubaoWorkQuotaSection />
           <SystemSection />
         </div>
       </div>
     </div>
   );
-}
+});

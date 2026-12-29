@@ -3,6 +3,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
 import { call, collectJSON, inTauri } from "./collector";
 import { L } from "./i18n";
 import { trayQuotaTooltip } from "./trayQuota";
+import type { QuotaDetailPayload } from "./quotaDetail";
 import { usePrefsVersion } from "./prefs";
 import { newerSnapshot, type SharedUsageState, type UsageSnapshot } from "./usageSnapshot";
 import { readTokeiFile, writeTokeiFile } from "./native";
@@ -19,10 +20,19 @@ export interface UsageStore {
   refreshing: boolean;
   previewing: boolean;
   lastUpdated: string;
+  updatedAt: number | null;
   refresh: () => void;
 }
 
 const UsageContext = createContext<UsageStore | null>(null);
+
+const RefreshContext = createContext<(() => void) | null>(null);
+
+export function useRefreshUsage() {
+  const refresh = useContext(RefreshContext);
+  if (!refresh) throw new Error("UsageProvider missing");
+  return refresh;
+}
 
 export function useUsageStore(): UsageStore {
   const store = useContext(UsageContext);
@@ -174,11 +184,17 @@ export function UsageProvider({ children, onUsage, shared = false, collectorRead
     };
   }, [refresh, follower]);
 
-  return <UsageContext.Provider value={{ usage, error, refreshing, previewing: source !== "live" && refreshing, lastUpdated, refresh }}>{children}</UsageContext.Provider>;
+  return (
+    <RefreshContext.Provider value={refresh}>
+      <UsageContext.Provider value={{ usage, error, refreshing, previewing: source !== "live" && refreshing, lastUpdated, updatedAt, refresh }}>
+        {children}
+      </UsageContext.Provider>
+    </RefreshContext.Provider>
+  );
 }
 
-export function pushTrayTooltip(usage: Usage) {
-  void call("set_tray_tooltip", { text: trayQuotaTooltip(usage) });
+export function pushTrayTooltip(usage: Usage, detail?: QuotaDetailPayload | null) {
+  void call("set_tray_tooltip", { text: trayQuotaTooltip(usage, detail) });
 }
 
 // key 写成 L() 的字面量，文案检查才认得出。

@@ -1,10 +1,13 @@
 import contextlib
 import io
 import json
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest import mock
 
@@ -25,6 +28,37 @@ class SyncSnapshotSafetyTests(unittest.TestCase):
         self.assertIn('@Published var syncStatus = ""', main)
         self.assertIn("completion: @escaping (GitSyncResult) -> Void", sync)
         self.assertNotIn("git push origin HEAD:main 2>/dev/null", sync)
+
+    @unittest.skipUnless(shutil.which("swiftc"), "requires Swift Foundation")
+    def test_reopening_settings_preserves_timer_and_initial_sync(self):
+        source = (Path(__file__).resolve().parents[1] / "Tokei/Sources/Tokei/main.swift").read_text()
+        methods = source[source.index("    func startAutoSync("):].split("\n}", 1)[0]
+        harness = """import Foundation
+        final class Schedule {
+            var offline = false, syncEnabled = true
+            var autoSyncTimer: Timer?
+            var autoSyncStartupWorkItem: DispatchWorkItem?
+            func doSync() {}
+        """ + methods + """
+        }
+        let schedule = Schedule()
+        schedule.startAutoSync(minutes: 5)
+        let timer = schedule.autoSyncTimer!, startup = schedule.autoSyncStartupWorkItem!
+        schedule.startAutoSync(minutes: 5)
+        precondition(schedule.autoSyncTimer === timer && schedule.autoSyncStartupWorkItem === startup)
+        schedule.startAutoSync(minutes: 30)
+        precondition(!timer.isValid && startup.isCancelled && schedule.autoSyncTimer!.timeInterval == 1800)
+        schedule.syncEnabled = false
+        schedule.startAutoSync(minutes: 30)
+        precondition(schedule.autoSyncTimer == nil && schedule.autoSyncStartupWorkItem == nil)
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            main = Path(tmp, "main.swift")
+            main.write_text(harness)
+            binary = Path(tmp, "schedule")
+            subprocess.run(["swiftc", "-module-cache-path", str(Path(tmp, "modules")), str(main),
+                            "-o", str(binary)], check=True, capture_output=True)
+            subprocess.run([str(binary)], check=True, capture_output=True)
 
     def test_replaces_destination_symlink_without_touching_its_target(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -97,6 +131,30 @@ class SyncSnapshotSafetyTests(unittest.TestCase):
              mock.patch.object(USAGE, "_load_json", return_value={}), \
              mock.patch.object(USAGE, "_write_configured_sync_snapshot", return_value=False):
             self.assertEqual(USAGE.write_sync_snapshot(), 1)
+
+    def test_explicit_sync_snapshot_preserves_copilot_daily_usage(self):
+        today = date.today().isoformat()
+        for cost in (0, 1.25):
+            with self.subTest(cost=cost), tempfile.TemporaryDirectory() as tmp:
+                ledger = {"tools": {"copilot": {
+                    today: {"out": 13, "reason": 7, "credits": 2, "cost": cost}}}}
+                config = {"sync_dir": tmp, "device_id": "test-device"}
+                with mock.patch.object(USAGE, "compute", return_value={}), \
+                     mock.patch.object(USAGE, "_pricing_metadata", return_value={}), \
+                     mock.patch.object(USAGE, "_load_quota_anchors", return_value={}), \
+                     mock.patch.object(USAGE, "_load_tokei_config", return_value=config), \
+                     mock.patch.object(USAGE, "_load_scan_cache", return_value={}), \
+                     mock.patch.object(USAGE, "_load_ledger", return_value=ledger):
+                    self.assertEqual(USAGE.write_sync_snapshot(), 0)
+                snapshot = json.loads((Path(tmp) / "test-device.json").read_text(encoding="utf-8"))
+                self.assertEqual(snapshot["_device"], "test-device")
+                self.assertEqual(snapshot["_ledger"], ledger)
+                daily = snapshot["_dashboard"]["daily"]
+                self.assertEqual(len(daily), 1)
+                self.assertEqual(daily[0]["date"], today)
+                self.assertEqual(daily[0]["copilot"], cost)
+                self.assertEqual(daily[0]["total"], cost)
+                self.assertEqual(daily[0]["tokens"], 20)
 
 
 if __name__ == "__main__":

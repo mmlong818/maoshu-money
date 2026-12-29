@@ -18,11 +18,22 @@ struct ProviderQuotaModelCheck {
             let usage = try JSONDecoder().decode(Usage.self, from: data)
             try expect(!usage.cursor.available, "disabled Cursor should decode as unavailable")
             try expect(!usage.zed.available, "disabled Zed should decode as unavailable")
+            try expect(!usage.kiro.available, "older usage snapshots do not include Kiro")
             try expect(!usage.sub2api.available, "disabled Sub2API should decode as unavailable")
             try expect(!usage.zai.available, "disabled z.ai should decode as unavailable")
             print("provider quota usage decode passed")
             return
         }
+        let kiro = try JSONDecoder().decode(ProviderQuotaStat.self, from: Data("""
+        {"available":true,"plan":"Kiro Pro+",
+         "windows":[{"id":"kiro-month","title":"月剩余","used_pct":73.519,
+                     "remaining_label":"26.5%","detail":"529.62 Credits"}],
+         "details":[{"label":"重置日期","value":"2027-01-01"}]}
+        """.utf8))
+        try expect(kiro.windows.first?.remaining_label == "26.5%" && kiro.usage == nil,
+                   "Kiro fractional credit balance must stay separate from tokens")
+        try expect(kiro.details.first?.value == "2027-01-01" && kiro.windows.first?.reset == nil,
+                   "Kiro calendar dates have no invented reset time")
         let data = Data("""
         {
           "available": true,
@@ -80,10 +91,13 @@ struct ProviderQuotaModelCheck {
           "quota": {
             "available": true,
             "plan": "X Premium+",
+            "usage_fetch": {"status":"partial","reported_events":287,"received_events":230,"accepted_events":226},
             "windows": [{"id": "grok-bot-period", "title": "本周期额度", "used_pct": 12.5}]
           }
         }
         """.utf8))
+        try expect(grokBot.quota.usage_fetch?.gapLabel?.contains("226 / 287") == true,
+                   "Grok Bot counts unique records in this fetch only")
         try expect(grokBot.ranges.today.calls == 2, "Grok Bot response count")
         try expect(grokBot.ranges.today.tools == 1, "Grok Bot tool count")
         try expect(grokBot.quota.windows.first?.used_pct == 12.5, "Grok Bot quota")
@@ -104,6 +118,26 @@ struct ProviderQuotaModelCheck {
                    "Gemini card should appear when the selected range has usage")
         try expect(geminiRanges.get(.yesterday).totalTokens == 160,
                    "Gemini selected-range total")
+
+        let historyQuota = try JSONDecoder().decode(ProviderQuotaStat.self, from: Data("""
+        {"available":true,"stale":false,"windows":[
+          {"id":"full","used_pct":0,"reset":2001},
+          {"id":"empty","used_pct":100},
+          {"id":"expired","used_pct":30,"reset":2000},
+          {"id":"unknown","used_pct":0,"usage_known":false},
+          {"id":"missing"},{"id":"invalid","used_pct":-1},
+          {"id":"invalid-high","used_pct":101},{"id":"","used_pct":20}
+        ]}
+        """.utf8))
+        let at = Date(timeIntervalSince1970: 2000)
+        try expect(historyQuota.remainingByWindow(at: at) == ["full": 100, "empty": 0],
+                   "only known, current quota readings may be recorded; retain real 0/100")
+        var staleHistory = historyQuota
+        staleHistory.stale = true
+        try expect(staleHistory.remainingByWindow(at: at).isEmpty, "stale quotas cannot become fresh samples")
+        staleHistory.stale = false
+        staleHistory.available = false
+        try expect(staleHistory.remainingByWindow(at: at).isEmpty, "unavailable quotas are skipped")
 
         print("provider quota model checks passed")
     }

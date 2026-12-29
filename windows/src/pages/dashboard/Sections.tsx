@@ -30,7 +30,7 @@ export function StatBar({
 }: {
   name: string;
   tokens: number;
-  cost: number;
+  cost: number | null;
   costCny?: number | null;
   maxTokens: number;
   tint: RGB;
@@ -59,7 +59,7 @@ export function StatBar({
           {Fmt.human(tokens)}
         </span>
         <span style={{ fontSize: fs(10), fontWeight: 600, fontFamily: MONO, color: T.secondary, whiteSpace: "nowrap", flex: "none" }}>
-          {Fmt.nativeMoney(cost, costCny)}
+          {cost === null ? <span title={L("明细与汇总有差异")}>—</span> : Fmt.nativeMoney(cost, costCny)}
         </span>
       </div>
       <div style={{ height: 5, position: "relative" }}>
@@ -94,6 +94,8 @@ export function modelTint(tool: string): RGB {
       return Theme.zai;
     case "grok_bot":
       return Theme.grokBot;
+    case "doubaowork":
+      return Theme.doubaoWork;
     case "grok":
       return Theme.grok;
     case "qoder":
@@ -110,6 +112,8 @@ export function modelTint(tool: string): RGB {
       return Theme.zcode;
     case "mimocode":
       return Theme.mimocode;
+    case "deveco":
+      return Theme.deveco;
     case "openclaw":
       return Theme.openclaw;
     case "pi":
@@ -132,6 +136,10 @@ export function modelTint(tool: string): RGB {
       return Theme.kimicode;
     case "musecode":
       return Theme.musecode;
+    case "reasonix":
+      return Theme.reasonix;
+    case "trae_cli":
+      return Theme.traeCLI;
     case "cmdcode":
       return Theme.cmdcode;
     case "copilot":
@@ -164,7 +172,7 @@ export function ModelSection({ models }: { models: ModelCost[] }) {
           key={`${m.tool}:${m.name}:${i}`}
           name={data(m.name)}
           tokens={modelTokens(m)}
-          cost={m.cost}
+          cost={m.cost_unverified ? null : m.cost}
           costCny={m.cost_cny}
           maxTokens={maxTokens}
           tint={modelTint(m.tool)}

@@ -1,15 +1,21 @@
 //! 跑采集脚本 `usage.30s.py`，把它打印的 JSON 原样交给前端。
 //!
-//! 安装版：Python 和脚本都在安装目录的资源里（`python/python.exe`、`collector/usage.30s.py`），
-//! 用户不需要自己装 Python。开发时：脚本取仓库根目录那份，Python 用系统里的。
+//! Windows 安装包自带 Python，Linux 安装包使用系统 Python。开发时脚本取仓库根目录那份。
 //! 两样都可以用环境变量 `TOKEI_PYTHON`、`TOKEI_SCRIPT` 指定。
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager};
+
+use crate::store::CollectorCredentials;
+
+const LEGACY_OPENCODE_GO_KEY: &str = "TOKEI_OPENCODE_GO_API_KEY";
+const OPENCODE_GO_QUOTA: &str = "TOKEI_OPENCODE_GO_QUOTA";
+const OPENCODE_GO_REQUIRES_OVERRIDE: &str = "TOKEI_OPENCODE_GO_REQUIRES_OVERRIDE";
+const PROVIDER_KEYS_STDIN: &str = "TOKEI_PROVIDER_KEYS_STDIN";
 
 /// 一轮采集正常一两秒；第一次扫完整历史可能要几十秒，再长就是卡住了。
 const TIMEOUT: Duration = Duration::from_secs(180);
@@ -71,8 +77,15 @@ pub fn resolve(app: &AppHandle) -> Result<Runtime, String> {
     }
 
     let script = script.ok_or_else(|| "找不到采集脚本 usage.30s.py".to_string())?;
-    let python =
-        python.unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "python" } else { "python3" }));
+    let python = python.unwrap_or_else(|| {
+        PathBuf::from(if cfg!(windows) {
+            "python"
+        } else if cfg!(target_os = "linux") {
+            "/usr/bin/python3"
+        } else {
+            "python3"
+        })
+    });
     Ok(Runtime { python, script })
 }
 
@@ -91,9 +104,24 @@ pub struct RawOutput {
     pub stderr: String,
 }
 
-/// 跑一次采集脚本，返回 stdout（UTF-8）。`env` 用来传 Key 这类只给脚本看的值。
-pub fn run(app: &AppHandle, args: &[String], env: &[(String, String)]) -> Result<String, String> {
-    let raw = run_raw(app, args, env, TIMEOUT)?;
+pub(crate) fn is_wrapped_year(args: &[String]) -> bool {
+    let args = match args {
+        [rest @ .., flag] if flag == "--separate-cursor" => rest,
+        _ => args,
+    };
+    matches!(args, [command, period, year]
+        if command == "--dashboard" && period == "--period"
+            && year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// 跑一次采集脚本，返回 stdout（UTF-8）。
+pub(crate) fn run(
+    app: &AppHandle,
+    args: &[String],
+    credentials: &CollectorCredentials,
+) -> Result<String, String> {
+    let timeout = if is_wrapped_year(args) { Duration::from_secs(60) } else { TIMEOUT };
+    let raw = run_raw(app, args, credentials, timeout)?;
     if raw.timed_out {
         return Err("采集超时".to_string());
     }
@@ -113,14 +141,14 @@ pub fn run(app: &AppHandle, args: &[String], env: &[(String, String)]) -> Result
 }
 
 /// 跑一次采集脚本，不管成败都把退出状态和两路输出交回来。
-pub fn run_raw(
+pub(crate) fn run_raw(
     app: &AppHandle,
     args: &[String],
-    env: &[(String, String)],
+    credentials: &CollectorCredentials,
     timeout: Duration,
 ) -> Result<RawOutput, String> {
     let runtime = resolve(app)?;
-    run_runtime(app, runtime, args, env, timeout)
+    run_runtime(app, runtime, args, credentials, timeout)
 }
 
 pub fn bridge_command(app: &AppHandle) -> Result<Command, String> {
@@ -143,6 +171,7 @@ pub fn bridge_command(app: &AppHandle) -> Result<Command, String> {
         .env("PYTHONIOENCODING", "utf-8")
         .env("TOKEI_WINDOWS_STATE_DIR", crate::store::tokei_dir()?)
         .env("TOKEI_GROK_BOT_AUTH_MARKER", authorization_marker(app)?)
+        .env_remove(LEGACY_OPENCODE_GO_KEY)
         .stdin(Stdio::null());
     #[cfg(windows)]
     {
@@ -152,6 +181,7 @@ pub fn bridge_command(app: &AppHandle) -> Result<Command, String> {
     Ok(command)
 }
 
+#[cfg(not(target_os = "linux"))]
 pub fn run_bridge(app: &AppHandle, mode: &str) -> Result<String, String> {
     let mut command = bridge_command(app)?;
     command
@@ -188,11 +218,41 @@ pub fn run_bridge(app: &AppHandle, mode: &str) -> Result<String, String> {
     String::from_utf8(output).map_err(|_| "Invalid Windows helper response".into())
 }
 
+fn configure_credentials(command: &mut Command, credentials: &CollectorCredentials) -> Option<Vec<u8>> {
+    // The desktop opt-in comes from config.json. Ignore old Tokei Go overrides.
+    command
+        .env_remove(LEGACY_OPENCODE_GO_KEY)
+        .env_remove(OPENCODE_GO_QUOTA)
+        .env_remove(OPENCODE_GO_REQUIRES_OVERRIDE)
+        .env_remove(PROVIDER_KEYS_STDIN);
+    if !credentials.opencode_go_enabled {
+        command.env(OPENCODE_GO_QUOTA, "0");
+    }
+    if cfg!(target_os = "linux") {
+        for (_, name) in crate::store::SECRETS {
+            command.env_remove(name);
+        }
+        command.env("TOKEI_GROK_BOT_QUOTA", "0");
+        if credentials.keys.is_empty() {
+            return None;
+        }
+        let payload = serde_json::to_vec(&credentials.keys)
+            .ok()
+            .filter(|bytes| bytes.len() <= 64 * 1024)?;
+        command.env(PROVIDER_KEYS_STDIN, "1").stdin(Stdio::piped());
+        return Some(payload);
+    }
+    for (name, value) in &credentials.keys {
+        command.env(name, value);
+    }
+    None
+}
+
 fn run_runtime(
     app: &AppHandle,
     runtime: Runtime,
     args: &[String],
-    env: &[(String, String)],
+    credentials: &CollectorCredentials,
     timeout: Duration,
 ) -> Result<RawOutput, String> {
     let mut command = Command::new(&runtime.python);
@@ -207,9 +267,7 @@ fn run_runtime(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for (key, value) in env {
-        command.env(key, value);
-    }
+    let credential_input = configure_credentials(&mut command, credentials);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -219,6 +277,12 @@ fn run_runtime(
     let mut child = command
         .spawn()
         .map_err(|err| format!("启动 Python 失败（{}）：{err}", runtime.python.display()))?;
+
+    let credential_writer = credential_input.zip(child.stdin.take()).map(|(payload, mut pipe)| {
+        std::thread::spawn(move || {
+            let _ = pipe.write_all(&payload);
+        })
+    });
 
     // 先把输出管道读走，否则输出大于管道缓冲时子进程会卡在写上。
     let mut stdout = child.stdout.take().expect("piped stdout");
@@ -251,6 +315,10 @@ fn run_runtime(
     };
     let elapsed = started.elapsed().as_secs_f64();
 
+    if let Some(writer) = credential_writer {
+        let _ = writer.join();
+    }
+
     let stdout = out_reader.join().unwrap_or_default();
     let stderr = err_reader.join().unwrap_or_default();
     let stdout = String::from_utf8(stdout).map_err(|err| format!("采集输出不是 UTF-8：{err}"))?;
@@ -266,4 +334,96 @@ fn run_runtime(
         stdout,
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yearly_receipt_reads_only_local_history() {
+        let mut args = vec!["--dashboard".into(), "--period".into(), "2026".into()];
+        assert!(is_wrapped_year(&args));
+        args.push("--separate-cursor".into());
+        assert!(is_wrapped_year(&args));
+        let credentials = crate::store::collector_credentials(&args);
+        assert!(credentials.keys.is_empty() && !credentials.opencode_go_enabled);
+        args[2] = "365d".into();
+        assert!(!is_wrapped_year(&args));
+    }
+
+    #[test]
+    fn opencode_go_obeys_consent_and_ignores_old_tokei_overrides() {
+        for opencode_go_enabled in [false, true] {
+            let mut command = Command::new("fixture");
+            command
+                .env(LEGACY_OPENCODE_GO_KEY, "inherited-fixture")
+                .env(OPENCODE_GO_QUOTA, "1")
+                .env(OPENCODE_GO_REQUIRES_OVERRIDE, "1")
+                .env(PROVIDER_KEYS_STDIN, "1");
+            let credentials = CollectorCredentials { keys: Vec::new(), opencode_go_enabled };
+            assert!(configure_credentials(&mut command, &credentials).is_none());
+            let expected = if opencode_go_enabled { None } else { Some(std::ffi::OsStr::new("0")) };
+            assert!(command.get_envs().any(|(name, value)| {
+                name == OPENCODE_GO_QUOTA && value == expected
+            }));
+            for var in [LEGACY_OPENCODE_GO_KEY, OPENCODE_GO_REQUIRES_OVERRIDE, PROVIDER_KEYS_STDIN] {
+                assert!(command.get_envs().any(|(name, value)| name == var && value.is_none()));
+            }
+        }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod portable_tests {
+    use super::*;
+
+    #[test]
+    fn linux_provider_key_stays_out_of_child_environment_and_go_override_is_ignored() {
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../usage.30s.py");
+        let mut command = Command::new(if cfg!(windows) { "python" } else { "/usr/bin/python3" });
+        command
+            .args(["-B", "-c", r#"
+import importlib.util
+import os
+import subprocess
+import sys
+import tempfile
+
+with tempfile.TemporaryDirectory() as fixture:
+    os.environ["HOME"] = fixture
+    os.environ["TOKEI_WINDOWS_STATE_DIR"] = fixture
+    spec = importlib.util.spec_from_file_location("collector_fixture", sys.argv[1])
+    collector = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = collector
+    spec.loader.exec_module(collector)
+    collector._PIPED_PROVIDER_KEYS = collector._read_provider_keys_from_stdin()
+    assert collector._provider_config_string("SUB2API_API_KEY", "sub2api_api_key") == "fixture-only"
+    assert "TOKEI_OPENCODE_GO_API_KEY" not in collector._PIPED_PROVIDER_KEYS
+    private_keys = ["TOKEI_OPENCODE_GO_API_KEY"]
+    if sys.platform == "win32":
+        assert os.environ["SUB2API_API_KEY"] == "fixture-only"
+    else:
+        private_keys.append("SUB2API_API_KEY")
+    assert not set(private_keys) & os.environ.keys()
+    subprocess.run(
+        [sys.executable, "-c", "import os, sys; assert not set(sys.argv[1:]) & os.environ.keys()", *private_keys],
+        check=True,
+    )
+"#])
+            .arg(script)
+            .env("TOKEI_HOST", "tauri")
+            .env("SUB2API_API_KEY", "inherited-fixture")
+            .env(LEGACY_OPENCODE_GO_KEY, "inherited-fixture");
+        let credentials = CollectorCredentials {
+            keys: vec![("SUB2API_API_KEY".into(), "fixture-only".into())],
+            opencode_go_enabled: true,
+        };
+        let payload = configure_credentials(&mut command, &credentials);
+        let mut child = command.spawn().unwrap();
+        if let Some(payload) = payload {
+            child.stdin.take().unwrap().write_all(&payload).unwrap();
+        }
+        assert!(child.wait().unwrap().success());
+    }
 }

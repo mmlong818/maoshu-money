@@ -3,6 +3,7 @@ import io
 import json
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -374,6 +375,65 @@ class PricingCacheTests(unittest.TestCase):
             self.assertEqual((rows[0]["pin"], rows[0]["pout"]), (0.3, 1.2))
             self.assertEqual(rows[0]["pref"], "MiniMax M3", "借来的单价要标出参照")
 
+    def test_deepseek_flash_gateway_aliases_keep_their_tier_and_reprice_warm_claude(self):
+        base = "deepseek/deepseek-v4.1-flash"
+        snapshot = base + "-1017"
+        logged = "deepseek-v4-1-flash-1214"
+        pro = "deepseek/deepseek-v4-pro"
+        catalog = {
+            base: {"in": 0.15, "out": 0.60},
+            snapshot: {"in": 0.13, "out": 0.50},
+            pro: {"in": 0.9, "out": 1.9},
+            "volcengine/" + logged: {"in": 0.2, "out": 0.7},
+        }
+        with mock.patch.object(USAGE, "_PRICING_DB", catalog), \
+             mock.patch.object(USAGE, "_DEFAULT_PRICES", {}), \
+             mock.patch.object(USAGE, "_OV_MODELS", {}), \
+             mock.patch.object(USAGE, "_CATALOG_INDEX", None):
+            for model in (logged, "DeepSeek-V4.1-Flash-1214", "deepseek/" + logged,
+                          "volcengine/deepseek-v4.1-flash-1214", "deepseek-v4-1-flash"):
+                with self.subTest(model=model):
+                    self.assertEqual(USAGE._pricing_id(model), base)
+                    self.assertEqual(USAGE.price_for(model)["in"], 0.15)
+            self.assertEqual(USAGE._pricing_id("deepseek-v4-1-flash-1017"), snapshot)
+            self.assertEqual(USAGE.price_for("volcengine/" + logged)["in"], 0.2)
+            self.assertEqual(USAGE._pricing_id("deepseek-v4-pro"), pro)
+            row, = USAGE._format_token_models({logged: {"in": 1000}})
+            self.assertEqual((row["pin"], row["pout"]), (0.15, 0.60))
+            self.assertIn("flash", row["pref"].lower())
+
+            effective = USAGE._effective_pricing_map()
+            previous = {m: {k: v for k, v in price.items() if k != "flash_aliases"}
+                        for m, price in effective.items()}
+            with tempfile.TemporaryDirectory() as tmp, \
+                 mock.patch.object(USAGE, "_PRICING_EFFECTIVE", effective), \
+                 mock.patch.object(USAGE, "_SCAN_CACHE_FILE", str(Path(tmp) / "scan-cache.json")):
+                Path(USAGE._SCAN_CACHE_FILE).write_text(json.dumps({
+                    "v": USAGE._SCAN_CACHE_VERSION, "_pricing_fingerprint": "before-185",
+                    "_pricing_effective": previous, "_pricing_aliases": USAGE._OV_ALIASES,
+                    "claude": {"warm": {"events": [
+                        {"model": logged, "in": 1_000_000, "out": 100_000, "cost": 1.09}
+                    ]}},
+                }), encoding="utf-8")
+                cache = USAGE._load_scan_cache()
+            changed = cache["_pricing_changed_models"]
+            self.assertIn(base, changed)
+            self.assertNotIn(pro, changed)
+            self.assertTrue(USAGE._reprice_claude_events(cache["claude"], changed))
+            event, = cache["claude"]["warm"]["events"]
+            self.assertAlmostEqual(event["cost"], 0.21)
+            self.assertEqual((event["model"], event["in"], event["out"]), (logged, 1_000_000, 100_000))
+            self.assertFalse(USAGE._reprice_claude_events(cache["claude"], changed))
+
+    def test_missing_flash_catalog_never_falls_back_to_pro(self):
+        with mock.patch.object(USAGE, "_PRICING_DB", {}), \
+             mock.patch.object(USAGE, "_OV_MODELS", {}), \
+             mock.patch.object(USAGE, "_CATALOG_INDEX", None):
+            for model in ("deepseek-v4-1-flash-1214", "deepseek-v4.1-flash-1214"):
+                self.assertIsNone(USAGE._pricing_id(model))
+                self.assertIsNone(USAGE._resolve_id(model))
+                self.assertEqual(USAGE._known_id_or_raw(model), model)
+
     def test_new_claude_generation_does_not_borrow_previous_generation_price(self):
         """OpenRouter 还没收录时，Haiku 5.5 用内置官方价，不会按 Haiku 4.5 计成 10 倍。"""
         with mock.patch.object(USAGE, "_PRICING_DB", {}), \
@@ -388,6 +448,60 @@ class PricingCacheTests(unittest.TestCase):
             )
             self.assertEqual(USAGE._resolve_id("claude-opus-5-5"), "anthropic/claude-opus-5.5")
             self.assertEqual(USAGE.price_for("claude-opus-5-5")["in"], 4.0)
+            for model in ("claude-fable-5-2", "claude-fable-5-2-20261109"):
+                with self.subTest(model=model):
+                    self.assertEqual(USAGE._resolve_id(model), "anthropic/claude-fable-5.2")
+                    self.assertEqual(USAGE.price_for(model), {
+                        "in": 8.0, "out": 40.0, "cache_read": 0.20,
+                        "write5m": 10.0, "write1h": 16.0,
+                    })
+
+    def test_fable_52_fast_mode_reprices_unchanged_transcripts_after_upgrade(self):
+        def row(model, speed):
+            return {
+                "type": "assistant",
+                "timestamp": datetime.now().astimezone().isoformat(),
+                "message": {
+                    "id": f"{model}-{speed}",
+                    "model": model,
+                    "usage": {
+                        "speed": speed,
+                        "input_tokens": 10_000, "output_tokens": 10_000,
+                        "cache_read_input_tokens": 10_000, "cache_creation_input_tokens": 20_000,
+                        "cache_creation": {
+                            "ephemeral_5m_input_tokens": 10_000, "ephemeral_1h_input_tokens": 10_000,
+                        },
+                        "server_tool_use": {"web_search_requests": 1},
+                    },
+                },
+            }
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(USAGE, "CLAUDE_DIR", tmp):
+            fable = Path(tmp) / "fable.jsonl"
+            opus = Path(tmp) / "opus.jsonl"
+            fable.write_text("".join(json.dumps(row("claude-fable-5-2", mode)) + "\n"
+                                     for mode in ("standard", "fast")), encoding="utf-8")
+            opus.write_text(json.dumps(row("claude-opus-5-5", "standard")) + "\n", encoding="utf-8")
+            bounds = USAGE.range_bounds()
+            cache = {}
+            with mock.patch.object(USAGE, "_CLAUDE_PERF_VERSION", 5), \
+                 mock.patch.object(USAGE, "_CLAUDE_FAST_PRICE_MULTIPLIERS", {}):
+                before = USAGE.scan_claude(bounds, cache)["ranges"]["today"]
+            for entry in cache["claude"].values():
+                for event in entry["events"]:
+                    event.pop("fast", None)
+
+            with mock.patch.object(USAGE, "_claude_parse_file", wraps=USAGE._claude_parse_file) as parse:
+                after = USAGE.scan_claude(bounds, cache)["ranges"]["today"]
+            self.assertEqual([call.args[0] for call in parse.call_args_list], [str(fable)])
+
+        old_fable = before["models"]["claude-fable-5-2"]
+        new_fable = after["models"]["claude-fable-5-2"]
+        self.assertAlmostEqual(old_fable["cost"], 0.752 * 2)
+        self.assertAlmostEqual(new_fable["cost"], 0.752 + 1.494)
+        self.assertEqual(after["models"]["claude-opus-5-5"], before["models"]["claude-opus-5-5"])
+        for field in ("in", "out", "cr", "cw", "ws"):
+            self.assertEqual(new_fable[field], old_fable[field])
 
     def test_haiku_55_long_prompts_bill_the_whole_request_at_the_higher_tier(self):
         """提示（输入 + 缓存读 + 缓存写）超过 100K 时，这次请求整体按 5 倍计。"""
@@ -416,13 +530,26 @@ class PricingCacheTests(unittest.TestCase):
         self.assertIn("anthropic/claude-haiku-5.5", loaded["_pricing_changed_models"])
         self.assertNotIn("anthropic/claude-opus-5.5", loaded["_pricing_changed_models"])
 
+    def test_codex_offline_defaults_and_installed_sol_rate_migration(self):
+        model = "openai/gpt-5.6-sol"
+        old = {"in": 4.0, "out": 20.0, "cache_read": 0.4, "cache_write": 5.0}
+        with mock.patch.object(USAGE, "_OFFICIAL_PRICING_DB", {}):
+            updated, _ = USAGE._merge_pricing_overrides({"models": {model: old}})
+            self.assertEqual(updated[model], USAGE._DEFAULT_PRICES[model])
+            custom, _ = USAGE._merge_pricing_overrides({"models": {model: dict(old, out=23.0)}})
+            self.assertEqual(custom[model]["out"], 23.0)
+            for mid in USAGE._CODEX_OFFLINE_FLAT:
+                self.assertFalse(USAGE._codex_rate(mid, "standard", 272001)[1])
+            for mid in USAGE._CODEX_OFFLINE_SHORT_FAST:
+                self.assertEqual(USAGE._codex_rate(mid, "fast", 272001)[1:3], (True, True))
+
     def test_current_official_and_snapshot_prices_resolve_exactly(self):
         self.assertEqual(USAGE._resolve_id("gpt-5.6"), "openai/gpt-5.6-sol")
         self.assertEqual(USAGE._raw_price("gpt-5.6"), {
-            "in": 4.0,
-            "out": 20.0,
-            "cache_read": 0.4,
-            "cache_write": 5.0,
+            "in": 5.0,
+            "out": 30.0,
+            "cache_read": 0.5,
+            "cache_write": 6.25,
         })
         self.assertEqual(
             USAGE._resolve_id("qwen3.8-max-0902"),

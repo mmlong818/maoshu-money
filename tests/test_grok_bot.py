@@ -1,7 +1,11 @@
+import csv
+import io
 import json
+import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -135,12 +139,42 @@ class GrokBotTests(unittest.TestCase):
         self.assertFalse(data["available"])
         self.assertEqual(data["usage"]["ranges"]["today"]["tokens"], 15)
 
+    def test_usage_only_reply_preserves_current_quota_for_the_same_authorization(self):
+        now = int(datetime.now().timestamp())
+        old = USAGE._normalize_grok_bot_quota({
+            "usagePercent": 53, "nextResetTimestampUtc": now + 3600,
+        }, updated=now - 60, source="grok-bot-api")
+        payload = {
+            "quotaFetched": False,
+            "usageFetched": True,
+            "updated": now,
+            "usageEventsDisplay": [{
+                "timestamp": str(now * 1000),
+                "model": "grok-code-fast-1",
+                "tokenUsage": {"inputTokens": 10, "outputTokens": 5},
+            }],
+        }
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(USAGE, "PROVIDER_QUOTA_CACHE", str(Path(tmp) / "quota.json")), \
+                mock.patch.object(USAGE, "_grok_bot_merge_events", side_effect=lambda data, **_: data):
+            USAGE._save_provider_quota_cache("grok_bot", "account-one", old, fetched_at=now - 60)
+            result = USAGE._grok_bot_native_result(payload, "account-one", None)
+            self.assertEqual(result["windows"], old["windows"])
+            self.assertTrue(result["stale"])
+            self.assertEqual(result["updated"], now - 60)
+            self.assertEqual(result["usage"]["ranges"]["today"]["tokens"], 15)
+            self.assertEqual(USAGE._cached_provider_quota("grok_bot", "account-one", 300), old)
+            self.assertFalse(USAGE._grok_bot_native_result(payload, "another-account", None)["available"])
+            USAGE._save_provider_quota_cache("grok_bot", "account-one", old)
+            no_limit = {**payload, "quotaFetched": True, "sandUsage": {"hasNonZeroIncludedLimit": False}}
+            self.assertFalse(USAGE._grok_bot_native_result(no_limit, "account-one", None)["available"])
+
     def test_provider_scan_uses_native_grok_bot_without_cursor_login(self):
         native = {"available": True, "windows": [], "source": "grok-bot-api"}
         with mock.patch.object(
                 USAGE, "_provider_quota_enabled",
                 side_effect=lambda provider: provider == "grok_bot"), \
-                mock.patch.object(USAGE, "_cursor_session", return_value=None), \
+                mock.patch.object(USAGE, "_cursor_session", return_value=None) as cursor_session, \
                 mock.patch.object(
                     USAGE, "fetch_grok_bot_quota", return_value=native) as fetch_native, \
                 mock.patch.object(USAGE, "fetch_cursor_quota") as fetch_cursor:
@@ -149,6 +183,7 @@ class GrokBotTests(unittest.TestCase):
         self.assertEqual(result["grok_bot"], native)
         fetch_native.assert_called_once_with()
         fetch_cursor.assert_not_called()
+        cursor_session.assert_not_called()
 
     @unittest.skipUnless(sys.platform == "darwin", "Uses the macOS Grok Bot helper and authorization")
     def test_native_grok_bot_login_is_preferred_and_cached(self):
@@ -195,11 +230,12 @@ class GrokBotTests(unittest.TestCase):
                 mock.patch.object(USAGE, "_grok_bot_active_account_id", return_value="c" * 64), \
                 mock.patch.object(USAGE, "_grok_bot_authorization_generation", return_value=2), \
                 mock.patch.object(USAGE, "_grok_bot_helper_sand_usage", return_value=None) as helper, \
-                mock.patch.object(USAGE, "_cursor_session", return_value=None):
+                mock.patch.object(USAGE, "_cursor_session", return_value=None) as cursor:
             self.assertEqual(USAGE.fetch_grok_bot_quota(), {})
             self.assertEqual(USAGE.fetch_grok_bot_quota(), {})
 
         helper.assert_called_once_with()
+        cursor.assert_not_called()
 
     @unittest.skipUnless(sys.platform == "darwin", "Uses the macOS Grok Bot helper and authorization")
     def test_recent_usage_cache_survives_missing_authorization_marker(self):
@@ -223,7 +259,6 @@ class GrokBotTests(unittest.TestCase):
             USAGE._save_provider_quota_cache("grok_bot", "old-marker", cached)
             with mock.patch.object(USAGE, "_grok_bot_active_account_id", return_value="a" * 64), \
                     mock.patch.object(USAGE, "_grok_bot_authorization_generation", return_value=None), \
-                    mock.patch.object(USAGE, "_grok_bot_repair_authorization_marker", return_value=False), \
                     mock.patch.object(USAGE, "_cursor_session", return_value=None):
                 quota = USAGE.fetch_grok_bot_quota()
 
@@ -256,7 +291,6 @@ class GrokBotTests(unittest.TestCase):
             )
             with mock.patch.object(USAGE, "_grok_bot_active_account_id", return_value="a" * 64), \
                     mock.patch.object(USAGE, "_grok_bot_authorization_generation", return_value=None), \
-                    mock.patch.object(USAGE, "_grok_bot_repair_authorization_marker", return_value=False), \
                     mock.patch.object(USAGE, "_cursor_session", return_value=None):
                 quota = USAGE.fetch_grok_bot_quota()
 
@@ -266,43 +300,46 @@ class GrokBotTests(unittest.TestCase):
         self.assertEqual(quota["usage"]["ranges"]["today"]["tokens"], 120)
 
     @unittest.skipUnless(sys.platform == "darwin", "Uses the macOS Grok Bot helper and authorization")
-    def test_missing_authorization_marker_is_repaired_without_user_prompt(self):
-        payload = {
-            "quotaFetched": True,
-            "usageFetched": False,
-            "sandUsage": {
-                "hasNonZeroIncludedLimit": True,
-                "usagePercent": 12.5,
-            },
-        }
+    def test_missing_authorization_marker_never_launches_a_helper(self):
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(USAGE, "PROVIDER_QUOTA_CACHE", str(Path(tmp) / "quota.json")), \
                 mock.patch.object(USAGE, "_grok_bot_active_account_id", return_value="e" * 64), \
-                mock.patch.object(
-                    USAGE, "_grok_bot_authorization_generation", side_effect=[None, 7]), \
-                mock.patch.object(
-                    USAGE, "_grok_bot_repair_authorization_marker", return_value=True) as repair, \
-                mock.patch.object(USAGE, "_grok_bot_helper_sand_usage", return_value=payload), \
-                mock.patch.object(USAGE, "_cursor_session") as cursor_session:
-            quota = USAGE.fetch_grok_bot_quota()
-
-        self.assertEqual(quota["windows"][0]["used_pct"], 12.5)
-        repair.assert_called_once_with()
-        cursor_session.assert_not_called()
+                mock.patch.object(USAGE, "_grok_bot_authorization_generation", return_value=None), \
+                mock.patch.object(USAGE, "_grok_bot_helper_sand_usage") as helper, \
+                mock.patch.object(USAGE, "_cursor_session") as cursor, \
+                mock.patch.object(USAGE.subprocess, "run") as launch:
+            for _ in range(3):
+                self.assertEqual(USAGE.fetch_grok_bot_quota(), {})
+        helper.assert_not_called()
+        cursor.assert_not_called()
+        launch.assert_not_called()
 
     @unittest.skipUnless(sys.platform == "darwin", "Uses the macOS Grok Bot helper and authorization")
-    def test_missing_marker_repair_failure_is_backed_off_for_five_minutes(self):
+    def test_missing_account_does_not_probe_other_keychain_credentials(self):
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(USAGE, "PROVIDER_QUOTA_CACHE", str(Path(tmp) / "quota.json")), \
-                mock.patch.object(USAGE, "_grok_bot_active_account_id", return_value="f" * 64), \
+                mock.patch.object(USAGE, "_grok_bot_active_account_id", return_value=None), \
                 mock.patch.object(USAGE, "_grok_bot_authorization_generation", return_value=None), \
-                mock.patch.object(
-                    USAGE, "_grok_bot_repair_authorization_marker", return_value=False) as repair, \
-                mock.patch.object(USAGE, "_cursor_session", return_value=None):
+                mock.patch.object(USAGE, "_cursor_session") as cursor, \
+                mock.patch.object(USAGE.subprocess, "run") as launch:
             self.assertEqual(USAGE.fetch_grok_bot_quota(), {})
-            self.assertEqual(USAGE.fetch_grok_bot_quota(), {})
+        cursor.assert_not_called()
+        launch.assert_not_called()
 
-        repair.assert_called_once_with()
+    @unittest.skipUnless(sys.platform == "darwin", "Uses the macOS Grok Bot helper and authorization")
+    def test_blocked_legacy_helper_keeps_history_without_starting_any_helper(self):
+        cached = {"available": False, "source": "cache", "stale": True, "usage": {"tokens": 120}}
+        with mock.patch.dict(os.environ, {"TOKEI_GROK_BOT_HELPER_BLOCKED": "1"}), \
+                mock.patch.object(USAGE, "_latest_cached_provider_quota", return_value=cached), \
+                mock.patch.object(USAGE, "_grok_bot_helper_sand_usage") as helper, \
+                mock.patch.object(USAGE, "_cursor_session") as cursor, \
+                mock.patch.object(USAGE.subprocess, "run") as launch:
+            for _ in range(3):
+                self.assertEqual(USAGE.fetch_grok_bot_quota(), cached)
+            self.assertIsNone(USAGE._grok_bot_helper_path())
+        helper.assert_not_called()
+        cursor.assert_not_called()
+        launch.assert_not_called()
 
     @unittest.skipUnless(sys.platform == "darwin", "Uses the macOS Grok Bot helper and authorization")
     def test_confirmed_empty_native_quota_does_not_fall_back_to_cursor(self):
@@ -336,10 +373,10 @@ class GrokBotTests(unittest.TestCase):
                 "grok_bot", marker, cached,
                 fetched_at=int(datetime.now().timestamp()) - 10 * 60,
             )
-            with mock.patch.object(USAGE, "fetch_cursor_quota", return_value={}) as fetch:
+            with mock.patch.object(USAGE, "_cursor_shared_status", side_effect=TimeoutError) as fetch:
                 quota = USAGE.fetch_grok_bot_quota(session)
 
-        fetch.assert_called_once_with(session, force=True)
+        fetch.assert_called_once_with(session)
         self.assertTrue(quota["stale"])
         self.assertEqual(quota["source"], "cache")
 
@@ -437,6 +474,7 @@ class GrokBotIncrementalEventsTests(unittest.TestCase):
     def payload(self, start_day, events):
         return {"quotaFetched": True, "usageFetched": True,
                 "usageStartDate": str(self.ms(start_day, 0)), "usageEventsDisplay": events,
+                "totalUsageEventsCount": len(events),
                 "sandUsage": {"hasNonZeroIncludedLimit": True, "usagePercent": 10}}
 
     def merge(self, payload):
@@ -462,9 +500,220 @@ class GrokBotIncrementalEventsTests(unittest.TestCase):
 
     def test_quota_only_payload_still_shows_stored_usage(self):
         self.merge(self.payload(self.today, [self.event(self.today, 70)]))
-        merged = self.merge({"quotaFetched": True, "usageFetched": False})
+        merged = self.merge({"quotaFetched": True, "usageFetched": False,
+                             "sandUsage": {"hasNonZeroIncludedLimit": True, "usagePercent": 15}})
         self.assertEqual(merged["usageEventsDisplay"][0]["tokenUsage"]["inputTokens"], 70,
                          "这次没拉到用量时用存档")
+        quota = USAGE._grok_bot_provider_data(merged)
+        self.assertTrue(quota["available"])
+        self.assertEqual(quota["usage_fetch"], {
+            "status": "unavailable", "latest_day": self.today.isoformat(),
+        })
+
+    def test_dashboard_export_restores_missing_days_without_adding_duplicate_tokens(self):
+        directory = Path(self.tmp.name)
+        export = directory / "usage.csv"
+        archive = directory / "saved.json"
+        today = self.today.isoformat()
+        event_time = datetime.fromtimestamp(self.ms(self.today) / 1000).astimezone().isoformat()
+        past = self.today - timedelta(days=1)
+        past_time = datetime.fromtimestamp(self.ms(past) / 1000).astimezone().isoformat()
+        usage = json.dumps({"prompt-text-tokens": "18", "cached-prompt-text-tokens": "70",
+                            "completion-text-tokens": "9", "cache-write-text-tokens": "3"})
+        bill = ["bill-1", event_time, "grok-bot", "usage", "fixture-principal",
+                usage, "grok-bot-default", "fixture@example.invalid"]
+        with export.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["Billing Item ID", "Event Time", "Product", "Charge Category",
+                             "Principal ID", "Usage", "Model", "User Email"])
+            writer.writerow(bill)
+            writer.writerow(bill)
+            writer.writerow(["bill-2", past_time, *bill[2:]])
+            writer.writerow(["bill-3", event_time, "grok-build", *bill[3:]])
+
+        cache_key = USAGE._grok_bot_provider_days_cache_key()
+        cached = {cache_key: {past.isoformat(): {"tokens": 42}}}
+        quotas = {"grok_bot": {"available": True, "usage_fetch": {"status": "unavailable"}}}
+        argv = ["usage.30s.py", "--import-grok-bot-usage", str(export), today]
+        with mock.patch.object(USAGE, "_grok_bot_export_path", return_value=str(archive)), \
+                mock.patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(USAGE.import_grok_bot_export(), 0)
+            self.assertEqual(USAGE.import_grok_bot_export(), 0)
+            USAGE._merge_grok_bot_provider_days(cached, quotas, cache_key)
+            self.assertNotIn(today, cached[cache_key])
+            self.assertEqual(json.loads(output.getvalue().splitlines()[0]), {
+                "from": today, "through": today, "days": 1, "tokens": 100, "events": 1,
+            })
+            self.assertEqual(quotas["grok_bot"]["usage_fetch"]["latest_day"], today)
+            day = quotas["grok_bot"]["usage"]["ranges"]["today"]
+            self.assertEqual(quotas["grok_bot"]["usage_fetch"]["latest_usage"], day)
+            self.assertEqual((day["tokens"], day["in"], day["out"], day["cr"], day["cw"], day["requests"]),
+                             (100, 18, 9, 70, 3, 1))
+            self.assertEqual(day["models"][0]["tokens"], 100)
+            dashboard = USAGE.build_daily_costs(refresh=False, _cache=cached)
+            self.assertTrue(any(row["tool"] == "grok_bot" and row["tokens"] == 100
+                                for row in dashboard["models"]))
+            cached[cache_key][today] = {"tokens": 120}
+            self.assertEqual(USAGE._grok_bot_usage_days_with_exports(cached[cache_key])[today],
+                             {"tokens": 120})
+        content = archive.read_text(encoding="utf-8")
+        for private_value in ("bill-1", "fixture-principal", "fixture@example.invalid"):
+            self.assertNotIn(private_value, content)
+
+    def test_partial_success_preserves_days_and_adds_new_rows_without_double_counting(self):
+        previous = self.today - timedelta(days=1)
+        if previous.year != self.today.year:
+            self.skipTest("Two days in the current year are required")
+        common = self.event(self.today, 100, 8)
+        self.merge(self.payload(previous, [self.event(previous, 90), common, self.event(self.today, 50, 9)]))
+        old_file = Path(USAGE._grok_bot_stored_days()[previous.isoformat()])
+        old_content = old_file.read_bytes()
+        unknown_model = self.event(self.today, 30, 10)
+        del unknown_model["model"]
+        partial = self.payload(previous, [common, unknown_model])
+        partial["totalUsageEventsCount"] = 4
+
+        self.merge(partial)
+        quota = USAGE._grok_bot_provider_data(self.merge(partial))
+
+        self.assertTrue(quota["available"])
+        self.assertFalse(quota["stale"])
+        self.assertEqual(old_file.read_bytes(), old_content)
+        self.assertEqual(quota["usage"]["ranges"]["yesterday"]["tokens"], 90)
+        today = quota["usage"]["ranges"]["today"]
+        self.assertEqual((today["tokens"], today["requests"]), (180, 3))
+        self.assertTrue(any(m["name"] == "模型未提供" and m["tokens"] == 30 for m in today["models"]))
+        self.assertEqual(quota["usage_fetch"], {
+            "status": "partial", "reported_events": 4, "received_events": 2, "accepted_events": 2,
+            "latest_day": self.today.isoformat(),
+        })
+
+        # A later complete response can apply a correction to an earlier event.
+        complete = self.payload(self.today, [common, self.event(self.today, 60, 9), unknown_model])
+        quota = USAGE._grok_bot_provider_data(self.merge(complete))
+        self.assertEqual(quota["usage"]["ranges"]["today"]["tokens"], 190)
+        self.assertEqual(quota["usage_fetch"]["status"], "complete")
+
+    def test_partial_reply_cannot_overwrite_full_totals_saved_by_an_older_scan(self):
+        cache_key = USAGE._grok_bot_provider_days_cache_key()
+        previous = self.today - timedelta(days=1)
+        if previous.year != self.today.year:
+            self.skipTest("Two days in the current year are required")
+        full = self.payload(previous, [self.event(previous, 100), self.event(previous, 50, 13)])
+        cached_quota = USAGE._grok_bot_provider_data(full)
+        cache = {cache_key: cached_quota["usage"]["days"]}
+        self.assertFalse(USAGE._grok_bot_stored_days(), "the event archive is already missing")
+        partial = self.payload(previous, [full["usageEventsDisplay"][0]])
+        partial["totalUsageEventsCount"] = 2
+        quotas = {"grok_bot": USAGE._grok_bot_provider_data(self.merge(partial))}
+
+        USAGE._merge_grok_bot_provider_days(cache, quotas, cache_key)
+
+        day = quotas["grok_bot"]["usage"]["ranges"]["yesterday"]
+        self.assertEqual((day["tokens"], day["requests"]), (150, 2))
+        self.assertEqual(quotas["grok_bot"]["usage_fetch"]["status"], "partial")
+
+        # Yesterday's archive still contains only one event. A complete reply
+        # for today must not lower yesterday's previously saved totals.
+        complete = self.payload(self.today, [self.event(self.today, 20)])
+        quotas["grok_bot"] = USAGE._grok_bot_provider_data(self.merge(complete))
+        USAGE._merge_grok_bot_provider_days(cache, quotas, cache_key)
+        ranges = quotas["grok_bot"]["usage"]["ranges"]
+        self.assertEqual(ranges["today"]["tokens"], 20)
+        self.assertEqual(ranges["yesterday"]["tokens"], 150)
+
+    def test_issue_145_count_is_per_fetch_not_archive_and_never_guesses_missing_usage(self):
+        rows = [dict(self.event(self.today, 1), eventKey=f"row-{i}") for i in range(226)]
+        del rows[0]["model"]
+        payload = dict(self.payload(self.today, rows), totalUsageEventsCount=287)
+        for _ in range(2):
+            data = USAGE._grok_bot_provider_data(self.merge(payload))
+            fetch = data["usage_fetch"]
+            self.assertEqual((fetch["status"], fetch["accepted_events"], fetch["reported_events"]),
+                             ("partial", 226, 287))
+            self.assertEqual(fetch["latest_day"], self.today.isoformat())
+            self.assertEqual(data["usage"]["ranges"]["today"]["tokens"], 226)
+        # Even a full-size reply containing a duplicate and a row without use
+        # cannot replace the previous valid event history.
+        bad = [rows[1], rows[1], dict(self.event(self.today, 0), eventKey="empty")]
+        data = USAGE._grok_bot_provider_data(self.merge(self.payload(self.today, bad)))
+        fetch = data["usage_fetch"]
+        self.assertEqual((fetch["status"], fetch["received_events"], fetch["accepted_events"]), ("partial", 3, 1))
+        self.assertEqual(data["usage"]["ranges"]["today"]["tokens"], 226)
+        self.assertEqual(USAGE._normalize_cursor_usage_events([rows[0]])["ranges"]["today"]["models"][0]["name"],
+                         "未知", "Cursor has a separate display policy")
+
+    def test_second_based_event_survives_archiving_alongside_old_milliseconds(self):
+        previous = self.event(self.today, 90, 8)
+        self.merge(self.payload(self.today, [previous]))
+        new = dict(self.event(self.today, 30, 9), model=" — ", clientType="sand",
+                   timestamp=str(self.ms(self.today, 9) // 1000), usageEventId="new")
+        for _ in range(2):
+            quota = USAGE._grok_bot_provider_data(self.merge(self.payload(self.today, [previous, new])))
+            self.assertEqual(quota["usage_fetch"]["accepted_events"], 2)
+            self.assertEqual(quota["usage_fetch"]["status"], "complete")
+            day = quota["usage"]["ranges"]["today"]
+            self.assertEqual((day["requests"], day["tokens"]), (2, 120))
+            self.assertTrue(any(m["name"] == "模型未提供" and m["tokens"] == 30 for m in day["models"]))
+        archive = USAGE._grok_bot_provider_data(self.merge(self.payload(self.today, [new, dict(new, model="-")])))
+        self.assertEqual(archive["usage_fetch"]["status"], "partial")
+        self.assertEqual(archive["usage"]["ranges"]["today"]["tokens"], 120)
+
+    def test_non_bot_rows_cannot_make_an_incomplete_reply_authoritative(self):
+        previous = self.event(self.today, 90, 8)
+        self.merge(self.payload(self.today, [previous]))
+        foreign = dict(self.event(self.today, 800, 9), clientType="cursor")
+        reply = self.merge(self.payload(self.today, [foreign]))
+        self.assertEqual(reply["usageFetch"]["accepted_events"], 0)
+        self.assertEqual(reply["usageFetch"]["status"], "partial")
+        self.assertEqual(reply["usageEventsDisplay"], [previous])
+
+    def test_fresh_quota_distinguishes_complete_empty_from_missing_detail(self):
+        for reported, expected in ((0, "complete"), (287, "partial")):
+            with self.subTest(reported=reported):
+                reply = dict(self.payload(self.today, []), totalUsageEventsCount=reported)
+                quota = USAGE._grok_bot_provider_data(self.merge(reply))
+                self.assertTrue(quota["available"])
+                self.assertNotIn("usage", quota)
+                self.assertEqual(quota["usage_fetch"]["status"], expected)
+                self.assertEqual(quota["usage_fetch"]["received_events"], 0)
+                self.assertEqual(quota["usage_fetch"]["reported_events"], reported)
+
+    def test_initial_backfill_accepts_the_reported_seventeen_megabyte_result(self):
+        path, state = (Path(value) for value in USAGE._grok_bot_helper_files())
+        payload = self.payload(self.today, [self.event(self.today, 123)])
+        raw = json.dumps(payload).encode("utf-8")
+        path.write_bytes(raw.ljust(17_378_979, b" "))
+        USAGE._atomic_write_json(str(state), {"marker": "fixture", "done": False})
+        self.assertEqual(USAGE._grok_bot_helper_take_result("fixture"), payload)
+        self.assertFalse(path.exists())
+        self.assertTrue(json.loads(state.read_text())["done"])
+
+    def test_oversize_backfill_retries_recent_usage_for_the_same_authorization(self):
+        path, state = (Path(value) for value in USAGE._grok_bot_helper_files())
+        path.write_bytes(b"x" * 1025)
+        USAGE._atomic_write_json(str(state), {"marker": "fixture", "done": False})
+        with mock.patch.object(USAGE, "_GROK_BOT_HELPER_MAX_BYTES", 1024):
+            self.assertIsNone(USAGE._grok_bot_helper_take_result("fixture"))
+        start = max(self.today - timedelta(days=1), self.today.replace(month=1, day=1))
+        expected = self.ms(start, 0)
+        self.assertEqual(json.loads(state.read_text())["minimum_start"], expected)
+        with mock.patch.object(USAGE, "_IS_WINDOWS", False), \
+                mock.patch.object(USAGE, "_grok_bot_helper_path", return_value="/fixture/helper"), \
+                mock.patch.object(USAGE, "_grok_bot_authorization_generation", return_value=1), \
+                mock.patch.object(USAGE, "_grok_bot_helper_running", return_value=True) as running, \
+                mock.patch.object(USAGE.subprocess, "Popen", return_value=mock.Mock(pid=123)) as launch:
+            self.assertEqual(USAGE._grok_bot_helper_start("fixture"), (True, True))
+            self.assertEqual(launch.call_args.args[0][-2], str(expected))
+            # The accounts share a result path. Simulate the first helper's
+            # lifetime without probing an unrelated PID on the test host.
+            self.assertEqual(USAGE._grok_bot_helper_start("other-account"), (True, False))
+            launch.assert_called_once()
+            self.assertEqual(json.loads(state.read_text())["marker"], "fixture")
+            running.return_value = False
+            self.assertEqual(USAGE._grok_bot_helper_start("other-account"), (True, True))
+            self.assertEqual(launch.call_count, 2)
+            self.assertEqual(launch.call_args.args[0][-2], "")
 
     def test_last_years_files_are_removed(self):
         directory = Path(USAGE._grok_bot_event_dir())
@@ -481,7 +730,8 @@ class GrokBotIncrementalEventsTests(unittest.TestCase):
         script = Path(self.tmp.name) / "helper.sh"
         script.write_text(f"#!/bin/sh\necho \"$@\" > '{args_file}'\nexit 2\n", encoding="utf-8")
         script.chmod(0o700)
-        with mock.patch.object(USAGE, "_grok_bot_helper_path", return_value=str(script)):
+        with mock.patch.object(USAGE, "_grok_bot_helper_path", return_value=str(script)), \
+                mock.patch.object(USAGE, "_grok_bot_authorization_generation", return_value=1):
             running, started = USAGE._grok_bot_helper_start("marker")
             import time
             for _ in range(50):

@@ -47,13 +47,16 @@ enum Theme {
 
     static let claude = Color(red: 0.92, green: 0.52, blue: 0.40)   // 柔珊瑚
     static let codex  = Color(red: 0.42, green: 0.68, blue: 0.98)   // 天青
+    static let skydive = Color(red: 0.28, green: 0.81, blue: 0.76)
     static let gemini = Color(red: 0.62, green: 0.52, blue: 0.92)   // 薰衣草
     static let cursor = Color(red: 0.72, green: 0.77, blue: 0.90)   // 光标银蓝
     static let zed = Color(red: 0.93, green: 0.38, blue: 0.30)      // Zed 珊瑚红
+    static let kiro = Color(red: 0.63, green: 0.49, blue: 0.98)
     static let sub2api = Color(red: 0.18, green: 0.78, blue: 0.85)  // API 青
     static let zai = Color(red: 0.38, green: 0.67, blue: 0.98)      // GLM 蓝
     static let grok   = Color(red: 0.65, green: 0.68, blue: 0.75)   // 冷灰银
     static let grokBot = Color(red: 0.95, green: 0.40, blue: 0.64)  // 星莓红
+    static let doubaoWork = Color(red: 0.35, green: 0.66, blue: 0.98)
     static let qoder  = Color(red: 0.90, green: 0.75, blue: 0.35)   // 琥珀金
     static let qoderwork = Color(red: 0.75, green: 0.65, blue: 0.30)  // 暗琥珀
     static let qodercli = Color(red: 0.96, green: 0.84, blue: 0.45)  // 亮琥珀
@@ -61,6 +64,7 @@ enum Theme {
     static let hermes = Color(red: 0.40, green: 0.82, blue: 0.60)   // 翠绿
     static let zcode = Color(red: 0.52, green: 0.80, blue: 0.34)    // 青柠绿
     static let mimocode = Color(red: 0.95, green: 0.50, blue: 0.26) // 暖橙
+    static let deveco = Color(red: 0.00, green: 0.49, blue: 1.00)   // 鸿蒙蓝
     static let openclaw = Color(red: 0.85, green: 0.45, blue: 0.68) // 玫红
     static let pi = Color(red: 0.74, green: 0.58, blue: 0.95)       // 柔紫
     static let primeAgent = Color(red: 0.96, green: 0.58, blue: 0.28) // 活力橙
@@ -72,13 +76,27 @@ enum Theme {
     static let qwencode = Color(red: 0.48, green: 0.55, blue: 0.95) // 靛蓝
     static let qwenwork = Color(red: 0.24, green: 0.72, blue: 0.68) // 千问青
     static let kimicode = Color(red: 0.20, green: 0.78, blue: 0.66) // 月石青
+    // Muse 的蓝色渐变用于浅底标记和卡背，暗底小字和图标单独提亮。
+    static let muse = Color(red: 0.34, green: 0.72, blue: 1)
+    private static let museBlues = [
+        Color(red: 0, green: 0.251, blue: 0.863),
+        Color(red: 0, green: 0.392, blue: 0.878),
+        Color(red: 0, green: 0.510, blue: 0.984),
+    ]
+    static let museInk = LinearGradient(colors: museBlues, startPoint: .topLeading, endPoint: .bottomTrailing)
+    static let museWash = LinearGradient(
+        colors: [museBlues[2].opacity(0.20), museBlues[1].opacity(0.11), museBlues[0].opacity(0.05)],
+        startPoint: .topLeading, endPoint: .bottomTrailing)
     static let musecode = Color(red: 0.10, green: 0.42, blue: 0.92) // Meta 蓝
+    static let reasonix = Color(red: 0.47, green: 0.54, blue: 0.98)
+    static let traeCLI = Color(red: 0.15, green: 0.78, blue: 0.55)
     static let cmdcode = Color(red: 0.22, green: 0.68, blue: 0.32) // 终端绿
     static let copilot = Color(red: 0.54, green: 0.34, blue: 0.90) // GitHub Copilot 紫（#8957E5 系）
     static let devin = Color(red: 0.42, green: 0.47, blue: 0.98)    // 深蓝紫
     static let minimax = Color(red: 0.91, green: 0.25, blue: 0.40)  // MiniMax 玫红
 
     static let panelWidth: CGFloat = 322
+    static let cardPadding: CGFloat = 13
     static let cardRadius: CGFloat = 16
     static let outerPad: CGFloat = 15
 
@@ -98,22 +116,56 @@ enum Theme {
     static let tTertiary  = Color.white.opacity(0.58)
 }
 
+// 卡片和分享图共用同一个标题标记。
+struct ToolCardMarker: View {
+    let toolID: String?
+    let tint: Color
+
+    var body: some View {
+        if toolID == "muse" {
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(Color.white.gradient)
+                .frame(width: 16, height: 16)
+                .overlay {
+                    Path { path in
+                        path.move(to: CGPoint(x: 2.5, y: 7.5))
+                        path.addQuadCurve(to: CGPoint(x: 5, y: 4.5), control: CGPoint(x: 4.5, y: 4))
+                        path.addLine(to: CGPoint(x: 4, y: 11.5))
+                        path.addLine(to: CGPoint(x: 8.5, y: 5))
+                        path.addLine(to: CGPoint(x: 8, y: 11.5))
+                        path.addLine(to: CGPoint(x: 11.5, y: 6.5))
+                        path.addLine(to: CGPoint(x: 11, y: 11.5))
+                        path.addQuadCurve(to: CGPoint(x: 13.5, y: 9), control: CGPoint(x: 11.5, y: 12))
+                    }
+                    .stroke(Theme.museInk, style: StrokeStyle(lineWidth: 1.65, lineCap: .round, lineJoin: .round))
+                }
+                .accessibilityHidden(true)
+        } else {
+            Circle().fill(tint.gradient).frame(width: 8, height: 8)
+                .shadow(color: tint.opacity(0.6), radius: 3)
+        }
+    }
+}
+
 // 毛玻璃之上的浮起卡片:淡色填充 + 渐变描边 + 柔和投影。
 struct Card<Content: View>: View {
     var tint: Color
+    var wash: LinearGradient? = nil
+    var liftsOnHover = true
     @ViewBuilder var content: () -> Content
     @State private var hover = false
     var body: some View {
         content()
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .padding(13)
+            .padding(Theme.cardPadding)
             .background(
                 RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
                     .fill(Color.black.opacity(0.26))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                            .fill(tint.opacity(0.08))
-                    )
+                    .overlay {
+                        let surface = RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                        if let wash { surface.fill(wash) }
+                        else { surface.fill(tint.opacity(0.08)) }
+                    }
                     .overlay(alignment: .top) {
                         RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
                             .fill(LinearGradient(
@@ -131,48 +183,21 @@ struct Card<Content: View>: View {
             .shadow(color: Color.black.opacity(hover ? 0.42 : 0.30),
                     radius: hover ? 16 : 12, x: 0, y: hover ? 9 : 6)
             .scaleEffect(hover ? 1.012 : 1)
-            .onHover { hover = $0 }
+            .onHover { if liftsOnHover { hover = $0 } }
             .animation(.easeOut(duration: 0.18), value: hover)
     }
 }
 
-struct EqualHeightGrid: Layout {
-    var columns = 2
-    var hSpacing: CGFloat = 13
-    var vSpacing: CGFloat = 13
+struct MeasuredAtWidth: Layout {
+    var width: CGFloat
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard !subviews.isEmpty else { return .zero }
-        let colW = colWidth(in: proposal.width ?? 600)
-        var h: CGFloat = 0
-        for row in stride(from: 0, to: subviews.count, by: columns) {
-            if row > 0 { h += vSpacing }
-            h += rowHeight(row: row, colW: colW, subviews: subviews)
-        }
-        return CGSize(width: proposal.width ?? 600, height: h)
+        subviews.first?.sizeThatFits(ProposedViewSize(width: width, height: proposal.height)) ?? .zero
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let colW = colWidth(in: bounds.width)
-        var y = bounds.minY
-        for row in stride(from: 0, to: subviews.count, by: columns) {
-            let rh = rowHeight(row: row, colW: colW, subviews: subviews)
-            for i in row..<min(row + columns, subviews.count) {
-                let x = bounds.minX + CGFloat(i - row) * (colW + hSpacing)
-                subviews[i].place(at: CGPoint(x: x, y: y), anchor: .topLeading,
-                                  proposal: .init(width: colW, height: rh))
-            }
-            y += rh + vSpacing
-        }
-    }
-
-    private func colWidth(in total: CGFloat) -> CGFloat {
-        (total - hSpacing * CGFloat(columns - 1)) / CGFloat(columns)
-    }
-    private func rowHeight(row: Int, colW: CGFloat, subviews: Subviews) -> CGFloat {
-        (row..<min(row + columns, subviews.count)).map {
-            subviews[$0].sizeThatFits(.init(width: colW, height: nil)).height
-        }.max() ?? 0
+        subviews.first?.place(at: CGPoint(x: bounds.midX, y: bounds.midY), anchor: .center,
+                              proposal: ProposedViewSize(width: width, height: bounds.height))
     }
 }
 
@@ -226,7 +251,7 @@ struct StatBar: View {
     var name: String
     var tokens: Int
     var cost_cny: Double? = nil
-    var cost: Double
+    var cost: Double?
     var maxTokens: Double
     var tint: Color
     var body: some View {
@@ -237,8 +262,12 @@ struct StatBar: View {
                 Spacer(minLength: 8)
                 Text(Fmt.human(tokens)).font(.system(size: Theme.fontSize(9.5), design: .monospaced))
                     .foregroundStyle(Theme.tTertiary)
-                Text(nativeMoney(cost, cost_cny)).font(.system(size: Theme.fontSize(10), weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Theme.tSecondary)
+                Group {
+                    if let cost { Text(nativeMoney(cost, cost_cny)) }
+                    else { Text("—").help(L("明细与汇总有差异")) }
+                }
+                .font(.system(size: Theme.fontSize(10), weight: .semibold, design: .monospaced))
+                .foregroundStyle(Theme.tSecondary)
             }
             GeometryReader { geo in
                 let ratio = maxTokens > 0 ? (Double(tokens) / maxTokens).squareRoot() : 0
@@ -341,16 +370,21 @@ struct SegmentedTabs: View {
     @State private var highlighted: RangeKey
     @Namespace private var ns
 
-    init(sel: Binding<RangeKey>) {
+    let compact: Bool
+
+    init(sel: Binding<RangeKey>, compact: Bool) {
+        self.compact = compact
         _sel = sel
         _highlighted = State(initialValue: sel.wrappedValue)
     }
 
-    var body: some View {
+    private func row(_ keys: ArraySlice<RangeKey>) -> some View {
         HStack(spacing: 2) {
-            ForEach(RangeKey.displayCases) { k in
+            ForEach(keys) { k in
                 let on = k == highlighted
                 Text(k.label)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
                     .font(.system(size: Theme.fontSize(12), weight: on ? .semibold : .regular))
                     .foregroundStyle(on ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
                     .frame(maxWidth: .infinity)
@@ -386,6 +420,19 @@ struct SegmentedTabs: View {
                     }
             }
         }
+    }
+
+    var body: some View {
+        let keys = RangeKey.displayCases
+        // Keep the same row count when the selected label changes weight.
+        VStack(spacing: 2) {
+            if compact && keys.contains(where: { $0.label.count > 4 }) {
+                row(keys.prefix(3))
+                row(keys.dropFirst(3))
+            } else {
+                row(keys[...])
+            }
+        }
         .padding(3)
         .background(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
@@ -402,13 +449,16 @@ struct SegmentedTabs: View {
 struct IconButton: View {
     var icon: String
     var label: String
+    var compact = false
     var action: () -> Void
     @State private var hover = false
     var body: some View {
         Button(action: action) {
             HStack(spacing: 4) {
-                Image(systemName: icon).font(.system(size: Theme.fontSize(10), weight: .semibold))
-                Text(label).font(.system(size: Theme.fontSize(11), weight: .medium))
+                Image(systemName: icon).font(.system(size: Theme.fontSize(compact ? 12 : 10), weight: .semibold))
+                if !compact {
+                    Text(label).font(.system(size: Theme.fontSize(11), weight: .medium))
+                }
             }
             .foregroundStyle(hover ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
             .padding(.horizontal, 9)
@@ -420,6 +470,8 @@ struct IconButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(Text(label))
+        .help(label)
         .onHover { hover = $0 }
     }
 }

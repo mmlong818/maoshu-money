@@ -245,7 +245,7 @@ export function remainingLabel(remaining: number): string {
   return clamped < 0.5 ? L("已用尽") : `${clamped.toFixed(0)}%`;
 }
 
-/** 一行额度（剩余百分比 + 重置时刻 + 细进度条）。 */
+/** 一行额度（百分比 + 重置时刻 + 细进度条）。 */
 export function QuotaRow({
   title,
   pct,
@@ -253,6 +253,9 @@ export function QuotaRow({
   reset,
   tint,
   stale = false,
+  dimWhenStale = true,
+  belowOne = false,
+  remainingText,
 }: {
   title: string;
   pct: number;
@@ -260,8 +263,12 @@ export function QuotaRow({
   reset?: number | null;
   tint: RGB;
   stale?: boolean;
+  dimWhenStale?: boolean;
+  belowOne?: boolean;
+  remainingText?: string | null;
 }) {
   const low = pct <= 15 && !stale;
+  const dimmed = stale && dimWhenStale;
   const resetSince = hasResetSinceReading(stale, reset);
   const help = resetSince
     ? L("窗口已在 %@ 重置，还没读到新窗口的额度", Fmt.reset(reset))
@@ -271,7 +278,7 @@ export function QuotaRow({
         ? L("%@ 后重置", Fmt.countdown(reset))
         : "";
   return (
-    <div title={help || undefined} style={{ display: "flex", flexDirection: "column", gap: 4, opacity: stale ? 0.65 : 1 }}>
+    <div title={help || undefined} style={{ display: "flex", flexDirection: "column", gap: 4, opacity: dimmed ? 0.65 : 1 }}>
       <HStack gap={6}>
         <span style={{ fontSize: fs(11), color: T.secondary, whiteSpace: "nowrap" }}>{title}</span>
         {detail && <span style={{ fontSize: fs(10), fontFamily: MONO, color: T.tertiary }}>{detail}</span>}
@@ -285,10 +292,10 @@ export function QuotaRow({
                 fontSize: fs(12),
                 fontWeight: 600,
                 fontFamily: MONO,
-                color: low ? rgba(Theme.red) : stale ? T.tertiary : T.primary,
+                color: low ? rgba(Theme.red) : dimmed ? T.tertiary : T.primary,
               }}
             >
-              {remainingLabel(pct)}
+              {remainingText ?? (belowOne ? "<1%" : remainingLabel(pct))}
             </span>
             {reset != null && (
               <span style={{ fontSize: fs(9.5), fontFamily: MONO, color: T.tertiary, whiteSpace: "nowrap" }}>
@@ -298,7 +305,7 @@ export function QuotaRow({
           </>
         )}
       </HStack>
-      {!resetSince && <MiniBar value={pct} tint={low ? rgba(Theme.red) : gradient(tint, stale ? 0.4 : 1)} />}
+      {!resetSince && <MiniBar value={pct} tint={low ? rgba(Theme.red) : gradient(tint, dimmed ? 0.4 : 1)} />}
     </div>
   );
 }
@@ -404,16 +411,16 @@ export function LabeledBadge({ label, value, tint }: { label: string; value: str
 }
 
 /** 平均输出速度、TTFT 中位数两格，只在有样本时出现。 */
-export function perfMetrics(perf: PerfStat | null | undefined, includeTTFT = true): Metric[] {
+export function perfMetrics(perf: PerfStat | null | undefined, includeTTFT = true, speedHelp?: string): Metric[] {
   if (!perf || !(perf.n > 0)) return [];
   const items: Metric[] = [
     metric(
       "gauge.medium",
       (perf.en ?? 0) > 0 ? L("平均输出速度（含等待）") : L("平均输出速度"),
-      Fmt.tps(perf.tps),
+      Fmt.tps(perf.tps, (perf.estimated ?? 0) > 0),
       (perf.en ?? 0) > 0
         ? L("输出 token 总数 ÷ 记录耗时；%@ 个请求中，%@ 个包含首字等待，无法还原纯生成速度", perf.n, perf.en)
-        : L("输出 token 总数 ÷ 生成总时长，来自 %@ 个请求；拿不到首字时间的请求按整个请求的耗时算", perf.n),
+        : speedHelp ?? L("输出 token 总数 ÷ 生成总时长，来自 %@ 个请求；拿不到首字时间的请求按整个请求的耗时算", perf.n),
     ),
   ];
   if (includeTTFT && perf.ttft != null) {

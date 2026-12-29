@@ -14,7 +14,7 @@ Windows 版（windows/src，Tauri + React）直接读同一份词表：它的 `L
 4. 词表里没有已经不用的旧词条。
 法、日、韩允许缺词，缺了界面回退英文。
 """
-import sys
+import shutil
 import ast
 import io
 import re
@@ -27,7 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "Tokei" / "Sources" / "Tokei"
 RESOURCES = ROOT / "Tokei" / "Localization"
-LANGUAGES = ("en", "fr", "ja", "ko")
+LANGUAGES = ("en", "fr", "ja", "ko", "zh-Hant", "zh-Hant-HK")
 CJK = re.compile(r"[一-鿿]")
 
 # 通过变量传给 L() 的 key：源码里看不到字面量，在这里登记。
@@ -46,7 +46,7 @@ DYNAMIC_KEYS = {
 
 # 采集器里不进 App 界面的中文：SwiftBar 文本输出、命令行提示、内部异常。
 COLLECTOR_IGNORE = re.compile(
-    r"\{F\}|font=|refresh=|^更新失败|^已更新 |^，保留 |^所有模型价格已匹配|^varint")
+    r"\{F\}|font=|refresh=|^更新失败|^所有模型价格已匹配|^varint")
 
 
 def _swift_literal_end(src, i):
@@ -236,8 +236,26 @@ def windows_keys():
     return keys
 
 
+def sync_script_keys():
+    """Messages the sync transaction script prints; the app shows them as the sync detail.
+
+    They sit in a multi-line string, which `swift_keys` skips, so collect them here:
+    `fail <code> "…"` and `printf '…\\n'`, with shell variables and %s turned into %@.
+    """
+    src = (SRC / "SyncManager.swift").read_text(encoding="utf-8")
+    start = src.index("static func transactionScript")
+    opening = src.index('"""', start)
+    body = src[opening:src.index('"""', opening + 3)]
+    keys = set()
+    for m in re.finditer(r"""fail \d+ "([^"]*)"|printf '([^']*)'""", body):
+        message = re.sub(r"\\\\n$", "", m.group(1) or m.group(2) or "")
+        if CJK.search(message):
+            keys.add(re.sub(r"\$\{?\w+\}?|%s", "%@", message))
+    return keys
+
+
 def all_keys():
-    keys = set(swift_keys()) | set(collector_keys()) | DYNAMIC_KEYS
+    keys = set(swift_keys()) | set(collector_keys()) | sync_script_keys() | DYNAMIC_KEYS
     return keys
 
 
@@ -255,10 +273,33 @@ plain = "普通标签"
             "单日 %@ 亿 token", "周末占 %@%%", "保留 {符号} %@ 个", "普通标签",
         })
 
+    def test_sync_script_messages_are_collected(self):
+        keys = sync_script_keys()
+        self.assertGreater(len(keys), 50)
+        for key in ("多设备同步完成", "push 失败", "同步仓库必须位于 main 分支，当前为 %@",
+                    "检测到其他设备同时更新，正在重试 %@/3"):
+            self.assertIn(key, keys)
+
     def test_every_interface_string_has_an_english_translation(self):
         english = load_strings("en")
         missing = sorted(all_keys() - set(english))
         self.assertEqual(missing, [], "英文词表缺这些句子：\n" + "\n".join(missing))
+
+    def test_traditional_chinese_covers_mac_and_hong_kong_overrides(self):
+        base = load_strings("zh-Hant")
+        hk = load_strings("zh-Hant-HK")
+        self.assertEqual(sorted(all_keys() - set(base)), [])
+        self.assertFalse(set(hk) - set(base))
+        self.assertTrue(all(v.strip() for v in [*base.values(), *hk.values()]))
+        for key in ("隐私与额度", "项目足迹", "年度最常用工具", "你的 %@ 年度小票已出"):
+            self.assertNotEqual(base[key], hk[key])
+
+    def test_hong_kong_uses_written_chinese_including_fallbacks(self):
+        # These vernacular particles belong in a separate Cantonese locale.
+        # Match the effective translations only, never user content or keys.
+        written = {**load_strings("zh-Hant"), **load_strings("zh-Hant-HK")}
+        for key, text in written.items():
+            self.assertNotRegex(text, r"[嘅喺咗啲嗰唔冇佢嚟㗎喇喎咁嘢]|睇收據|仲計緊", key)
 
     def test_every_translation_keeps_the_placeholders_of_the_original(self):
         for language in LANGUAGES:
@@ -288,7 +329,7 @@ plain = "普通标签"
             for m in re.finditer(r'\bL\("((?:[^"\\]|\\.)*)"\)', src):
                 self.assertNotIn("%@", m.group(1), f"{path.name}: {m.group(0)}")
 
-    @unittest.skipUnless(sys.platform == "darwin", "Native Swift app tests require macOS")
+    @unittest.skipUnless(shutil.which("swiftc"), "Swift compiler required")
     def test_the_swift_lookup_behaves(self):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "l10n-check"
@@ -307,6 +348,8 @@ class PackagingTests(unittest.TestCase):
         script = (ROOT / "Tokei" / "package.sh").read_text(encoding="utf-8")
         self.assertIn("Localization/*.lproj", script)
         self.assertIn("CFBundleLocalizations", script)
+        for language in LANGUAGES:
+            self.assertIn(f"<string>{language}</string>", script)
 
 
 if __name__ == "__main__":

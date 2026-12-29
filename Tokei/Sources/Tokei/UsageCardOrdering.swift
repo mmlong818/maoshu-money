@@ -25,6 +25,7 @@ enum UsageCardOrdering {
             let r = u.grok.ranges.get(range)
             return r.usage_available ? r.tokens : 0
         case "grok-bot": return u.grokBot.quota.usage?.ranges.get(range).totalTokens ?? 0
+        case "doubaowork": return 0 // Unknown token total; used for ordering only.
         case "qoder":
             let r = u.qoder.ranges.get(range)
             return r.in + r.cached + r.out
@@ -42,6 +43,7 @@ enum UsageCardOrdering {
         case "copilot":
             let r = u.copilot.ranges.get(range)
             return r.out + r.reason
+        case "muse": return u.muse.get(range).tokens
         case "musecode":
             let r = u.musecode.ranges.get(range)
             return r.in + r.out + r.cr + r.cw
@@ -51,6 +53,7 @@ enum UsageCardOrdering {
         switch id {
         case "zcode": r = u.zcode.ranges.get(range)
         case "mimocode": r = u.mimocode.ranges.get(range)
+        case "deveco": r = u.deveco.ranges.get(range)
         case "pi": r = u.pi.ranges.get(range)
         case "prime_agent": r = u.prime_agent.ranges.get(range)
         case "workbuddy": r = u.workbuddy.ranges.get(range)
@@ -61,6 +64,8 @@ enum UsageCardOrdering {
         case "qwencode": r = u.qwencode.ranges.get(range)
         case "kimicode": r = u.kimicode.ranges.get(range)
         case "cmdcode": r = u.cmdcode.ranges.get(range)
+        case "reasonix": r = u.reasonix.ranges.get(range)
+        case "trae_cli": r = u.trae_cli.ranges.get(range)
         default: return 0
         }
         return r.in + r.out + r.cr + r.cw + r.reason

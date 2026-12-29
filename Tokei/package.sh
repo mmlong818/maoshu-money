@@ -57,7 +57,8 @@ for arch in $ARCHS; do
         arm64|x86_64) ;;
         *) echo "TOKEI_ARCHS 只支持 arm64 / x86_64: $arch" >&2; exit 1 ;;
     esac
-    swift build -c release --arch "$arch" --jobs "$BUILD_JOBS"
+    # Swift Build can share Products/Release across architectures within one scratch directory.
+    swift build -c release --arch "$arch" --scratch-path ".build/package-$arch" --jobs "$BUILD_JOBS"
 done
 
 APP="Tokei.app"
@@ -70,7 +71,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Resources"
 merge_arches() {
     local product="$1" output="$2" slices=() arch
     for arch in $ARCHS; do
-        slices+=("$(swift build -c release --arch "$arch" --show-bin-path)/$product")
+        slices+=("$(swift build -c release --arch "$arch" --scratch-path ".build/package-$arch" --show-bin-path)/$product")
     done
     lipo -create "${slices[@]}" -output "$output"
     for arch in $ARCHS; do
@@ -83,11 +84,14 @@ chmod 755 "$APP/Contents/MacOS/Tokei" "$APP/Contents/Helpers/TokeiGrokBotHelper"
 
 # 打包 Python 脚本和配置到 Resources
 cp "$PROJ_DIR/usage.30s.py" "$APP/Contents/Resources/"
+cp "$PROJ_DIR/doubaowork-quota.js" "$APP/Contents/Resources/"
 [ -f "$PROJ_DIR/pricing.json" ] && cp "$PROJ_DIR/pricing.json" "$APP/Contents/Resources/"
 [ -f "$PROJ_DIR/pricing_overrides.json" ] && cp "$PROJ_DIR/pricing_overrides.json" "$APP/Contents/Resources/"
 [ -f "AppIcon.icns" ] && cp "AppIcon.icns" "$APP/Contents/Resources/"
 [ -d "Sources/Tokei/Resources/sit" ] && cp -R "Sources/Tokei/Resources/sit" "$APP/Contents/Resources/"
+cp "Sources/Tokei/Resources/SantaHat.svg" "$APP/Contents/Resources/"
 [ -f "Sources/Tokei/Resources/github-mark.png" ] && cp "Sources/Tokei/Resources/github-mark.png" "$APP/Contents/Resources/"
+cp -R "Sources/Tokei/Resources/AnnualPosters" "$APP/Contents/Resources/"
 # 界面词表：中文是源语言（代码里的原文就是 key），其他语言各一份 <lang>.lproj
 for lproj in Localization/*.lproj; do
     [ -d "$lproj" ] && cp -R "$lproj" "$APP/Contents/Resources/"
@@ -111,7 +115,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
     <key>CFBundleLocalizations</key>
-    <array><string>zh-Hans</string><string>en</string><string>fr</string><string>ja</string><string>ko</string></array>
+    <array><string>zh-Hans</string><string>zh-Hant</string><string>zh-Hant-HK</string><string>en</string><string>fr</string><string>ja</string><string>ko</string></array>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>

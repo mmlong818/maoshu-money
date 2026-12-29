@@ -1,6 +1,10 @@
+import io
 import json
+import os
+import subprocess
 import tempfile
 import unittest
+import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -206,9 +210,97 @@ class GrokQuotaTests(unittest.TestCase):
             now_epoch=1_700_000_000,
         )
         self.assertTrue(quota["stale"])
-        self.assertEqual(quota["pct"], 0.0)
-        self.assertIsNone(quota["reset"])
-        self.assertEqual(quota["products"][0]["pct"], 0.0)
+        self.assertEqual(quota["pct"], 80.0)
+        self.assertEqual(quota["reset"], 1_577_836_800)
+        self.assertEqual(quota["products"][0]["pct"], 70.0)
+
+    def _install_cli_fixture(self):
+        executable = Path(USAGE.GROK_HOME) / "bin" / ("grok.exe" if USAGE._IS_WINDOWS else "grok")
+        executable.parent.mkdir()
+        executable.write_text("synthetic", encoding="utf-8")
+        executable.chmod(0o700)
+        return executable
+
+    def test_official_cli_quota_is_opt_in_cached_and_uses_a_restricted_environment(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(USAGE, "PROVIDER_QUOTA_CACHE", str(Path(tmp) / "providers.json")):
+            root = Path(tmp)
+            self.configure(root)
+            self._write_auth()
+            executable = self._install_cli_fixture()
+
+            def cli_output(args, **kwargs):
+                self.assertEqual(args, [str(executable), "usage", "--json"])
+                # A working CLI took 10.32s to return usage on macOS.
+                self.assertGreater(kwargs["timeout"], 10.32)
+                self.assertLessEqual(kwargs["timeout"], 15)
+                self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+                self.assertNotIn("TOKEI_ZED_API_TOKEN", kwargs["env"])
+                self.assertEqual(kwargs["cwd"], USAGE.GROK_HOME)
+                kwargs["stdout"].write(json.dumps({
+                    "status": "ok", "plan": "Premium", "period": "weekly",
+                    "usedPercent": 53.846154, "resetsAt": "2026-07-21T08:24:06Z",
+                }).encode())
+                return subprocess.CompletedProcess(args, 0)
+
+            with mock.patch.dict(os.environ, {"TOKEI_ZED_API_TOKEN": "synthetic"}), \
+                    mock.patch("subprocess.run", side_effect=cli_output) as run, \
+                    mock.patch("urllib.request.urlopen") as http:
+                self.assertIsNone(USAGE.fetch_grok_live_quota())
+                self.enable_live(root)
+                quota = USAGE.scan_grok_quota()
+                self.assertEqual(quota, USAGE.scan_grok_quota())
+                self.assertEqual((quota["source"], quota["pct"], quota["window"]),
+                                 ("cli", 53.846154, "week"))
+                run.assert_called_once()
+                http.assert_not_called()
+
+    def test_cli_timeout_and_cooldown_do_not_report_expired_legacy_login(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(USAGE, "PROVIDER_QUOTA_CACHE", str(Path(tmp) / "providers.json")):
+            root = Path(tmp)
+            self.configure(root)
+            self.enable_live(root)
+            self._write_auth(expires_at="2026-07-19T10:00:00Z")
+            self._install_cli_fixture()
+            with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("grok", 15)) as run, \
+                    mock.patch("urllib.request.urlopen") as http:
+                self.assertEqual(USAGE.scan_grok_quota(), {})
+                self.assertEqual(USAGE.scan_grok_quota(), {})
+                run.assert_called_once()
+                http.assert_not_called()
+
+    def test_cli_timeout_keeps_log_quota_when_legacy_billing_returns_401(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(USAGE, "PROVIDER_QUOTA_CACHE", str(Path(tmp) / "providers.json")):
+            root = Path(tmp)
+            self.configure(root)
+            self.enable_live(root)
+            self._write_auth()
+            self._install_cli_fixture()
+            write_jsonl(Path(USAGE.GROK_LOG), [
+                self.billing_line(41.0, "2026-07-14T08:24:06+00:00",
+                                  "2026-07-21T08:24:06+00:00", ts="2026-07-19T03:00:00+00:00"),
+            ])
+            error = urllib.error.HTTPError(USAGE._GROK_LIVE_BILLING_URL, 401, "Unauthorized", {}, io.BytesIO())
+            with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("grok", 15)), \
+                    mock.patch("urllib.request.urlopen", side_effect=error) as http:
+                quota = USAGE.scan_grok_quota()
+                http.assert_called_once()
+                self.assertEqual((quota["source"], quota["pct"]), ("log", 41.0))
+                self.assertNotIn("auth_expired", quota)
+
+    def test_legacy_billing_selects_xai_oauth_and_ignores_other_login_profiles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.configure(Path(tmp))
+            self._write_auth(token="official")
+            path = Path(USAGE.GROK_AUTH)
+            supported = json.loads(path.read_text())
+            other = {"https://sso.example.net::id": {"key": "foreign", "auth_mode": "oidc"}}
+            path.write_text(json.dumps({**other, **supported}))
+            self.assertEqual(USAGE._grok_auth_state(), ("official", False))
+            path.write_text(json.dumps(other))
+            self.assertEqual(USAGE._grok_auth_state(), (None, False))
 
     def _write_auth(self, token="test-token", expires_at=None):
         Path(USAGE.GROK_AUTH).parent.mkdir(parents=True, exist_ok=True)

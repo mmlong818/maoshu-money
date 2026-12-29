@@ -8,6 +8,7 @@ import { Icon } from "../ui/Icon";
 import {
   CardHead,
   CostHeadline,
+  hasResetSinceReading,
   HStack,
   metric,
   MetricGrid,
@@ -30,6 +31,7 @@ export interface ProviderQuotaWindow {
   id?: string;
   title?: string;
   used_pct?: number | null;
+  remaining_label?: string | null;
   reset?: number | null;
   window_minutes?: number | null;
   detail?: string | null;
@@ -45,11 +47,24 @@ export interface ProviderQuotaDetail {
 
 export interface ProviderQuotaStat {
   available?: boolean;
+  account_id?: string;
+  mixed_since?: number;
+  accounts?: ProviderQuotaStat[];
+  status?: string | null;
   plan?: string | null;
   account?: string | null;
   windows?: ProviderQuotaWindow[];
   details?: ProviderQuotaDetail[];
   usage?: TokenUsageStat | null;
+  usage_fetch?: {
+    status: "complete" | "partial" | "unavailable";
+    reported_events?: number;
+    received_events?: number;
+    accepted_events?: number;
+    latest_day?: string;
+    latest_usage?: TokenUsageRange;
+    complete_from_day?: string;
+  };
   source?: string | null;
   updated?: number | null;
   stale?: boolean;
@@ -85,7 +100,9 @@ function detailValue(detail: ProviderQuotaDetail): string {
 }
 
 /** 套餐 / 账号、各额度窗口、明细与更新时间。 */
-export function ProviderQuotaContent({ quota, tint }: { quota: ProviderQuotaStat; tint: RGB }) {
+export function ProviderQuotaContent({ quota, tint, expiresAtReset = false }: {
+  quota: ProviderQuotaStat; tint: RGB; expiresAtReset?: boolean;
+}) {
   const windows = quota.windows ?? [];
   const details = (quota.details ?? []).slice(0, 12);
   return (
@@ -110,9 +127,12 @@ export function ProviderQuotaContent({ quota, tint }: { quota: ProviderQuotaStat
               key={w.id || index}
               title={title}
               pct={Math.max(0, Math.min(100, 100 - w.used_pct))}
+              remainingText={w.id === "kiro-month" ? w.remaining_label : undefined}
               detail={w.detail ? data(w.detail) : null}
               reset={w.reset}
               tint={tint}
+              stale={expiresAtReset && (quota.stale === true || hasResetSinceReading(true, w.reset))}
+              dimWhenStale={!expiresAtReset}
             />
           );
         }
@@ -165,12 +185,14 @@ export function ProviderTokenUsageContent({
   tint,
   ctx,
   periodLabel,
+  note,
   showModels = true,
 }: {
   r: TokenUsageRange;
   tint: RGB;
   ctx: CardContext;
   periodLabel?: string;
+  note?: string;
   showModels?: boolean;
 }) {
   const r = tokenRange(raw);
@@ -188,7 +210,7 @@ export function ProviderTokenUsageContent({
   return (
     <VStack gap={9}>
       <CostHeadline value={Fmt.human(totalTokens(raw))} caption={L("%@ 账号总量", r.coverage ? data(r.coverage) : label)} />
-      <span style={{ fontSize: fs(8.5), color: T.tertiary }}>{L("账号级用量 · 单列统计，避免与本地工具日志重复计算")}</span>
+      <span style={{ fontSize: fs(8.5), color: T.tertiary }}>{note ?? L("账号级用量 · 单列统计，避免与本地工具日志重复计算")}</span>
       {(top.length > 0 || details.length > 0) && <MetricGrid top={top} hit={r.hit} extra={details} tint={tint} />}
       {showModels && r.models.length > 0 && <ModelDisclosure rows={tokenModelRows(r.models)} tint={tint} periodLabel={label} />}
     </VStack>
@@ -210,10 +232,10 @@ function accountUsage(quota: ProviderQuotaStat, range: CardContext["range"]): To
 interface ProviderQuotaCardConfig {
   id: string;
   key: string;
-  name: string;
+  name: CardSpec["name"];
   visibleKey: string;
   tint: RGB;
-  setupHint: () => string;
+  setupHint: (status?: string | null) => string;
   /** Cursor、z.ai 有账号级用量：有用量就是标准卡，否则是只显示额度的小卡。 */
   hasAccountUsage?: boolean;
   /** Zed、Sub2API：打开开关就画（没配置时显示设置提示）。 */
@@ -222,6 +244,7 @@ interface ProviderQuotaCardConfig {
 
 function providerQuotaCard(config: ProviderQuotaCardConfig): CardSpec {
   const usageOf = (ctx: CardContext) => (config.hasAccountUsage ? accountUsage(quotaOf(ctx, config.key), ctx.range) : EMPTY_TOKEN_RANGE);
+  const isBuild = config.id === "cursor";
   return {
     id: config.id,
     name: config.name,
@@ -232,7 +255,9 @@ function providerQuotaCard(config: ProviderQuotaCardConfig): CardSpec {
       if (config.activeWhenVisible) return true;
       const quota = quotaOf(ctx, config.key);
       const r = usageOf(ctx);
-      if (config.id === "cursor") return totalTokens(r) > 0 || (r.requests ?? 0) > 0;
+      if (isBuild) return totalTokens(r) > 0 || (r.requests ?? 0) > 0 ||
+        quota.status === "protected_login" ||
+        Boolean(quota.available && (quota.windows?.length || quota.details?.length));
       return Boolean(quota.available) || totalTokens(r) > 0;
     },
     presentation: (ctx) => {
@@ -250,15 +275,23 @@ function providerQuotaCard(config: ProviderQuotaCardConfig): CardSpec {
       const hasUsage = totalTokens(r) > 0 || (r.requests ?? 0) > 0;
       return (
         <VStack>
-          <CardHead title={config.name} tint={config.tint} />
-          {hasUsage && <ProviderTokenUsageContent r={r} tint={config.tint} ctx={ctx} />}
+          <CardHead title={typeof config.name === "function" ? config.name() : config.name} tint={config.tint} />
+          {hasUsage && <ProviderTokenUsageContent r={r} tint={config.tint} ctx={ctx}
+            note={isBuild ? L("原 Cursor · 账号用量可能包含 CLI，单列统计") : undefined} />}
+          {isBuild && quota.usage_fetch?.status === "unavailable" && (
+            <span style={{ fontSize: fs(8.5), color: T.tertiary }}>
+              {hasUsage ? L("官方用量暂未更新 · 显示已保存的记录") : L("额度已更新 · 该时段用量明细暂不可用")}
+            </span>
+          )}
           {quota.available ? (
             <>
               {hasUsage && <ThinDivider />}
-              <ProviderQuotaContent quota={quota} tint={config.tint} />
+              <ProviderQuotaContent quota={quota} tint={config.tint} expiresAtReset={isBuild} />
             </>
           ) : (
-            !hasUsage && <SetupHint text={config.setupHint()} />
+            !hasUsage && <SetupHint text={isBuild && quota.status === "protected_login"
+              ? L("桌面端登录信息已加密，暂时无法读取账号额度和用量。无需重新登录。")
+              : config.setupHint(quota.status)} />
           )}
         </VStack>
       );
@@ -269,11 +302,11 @@ function providerQuotaCard(config: ProviderQuotaCardConfig): CardSpec {
 export const cursorCard = providerQuotaCard({
   id: "cursor",
   key: "cursor",
-  name: "Cursor",
+  name: () => L("Grok Build 账号"),
   visibleKey: "showCursor",
   tint: Theme.cursor,
   hasAccountUsage: true,
-  setupHint: () => L("请确认 Cursor.app 已登录；猫叔 会复用其本地登录态读取额度。"),
+  setupHint: () => L("请先登录 Grok Build 桌面端（原 Cursor）。"),
 });
 
 export const zedCard = providerQuotaCard({
@@ -284,6 +317,22 @@ export const zedCard = providerQuotaCard({
   tint: Theme.zed,
   activeWhenVisible: true,
   setupHint: () => L("请先在 Zed 中登录 GitHub，再到设置的「Provider 额度」中授权读取登录态。"),
+});
+
+export const kiroCard = providerQuotaCard({
+  id: "kiro",
+  key: "kiro",
+  name: "Kiro",
+  visibleKey: "showKiro",
+  tint: Theme.kiro,
+  activeWhenVisible: true,
+  setupHint: (status) => {
+    if (!status) return L("正在查询 Kiro 额度…");
+    if (status === "missing_cli") return L("请先安装 Kiro CLI 并登录。");
+    if (status === "check_login") return L("请在 Kiro CLI 中检查登录状态。");
+    if (status === "no_details") return L("Kiro 未返回月度明细，请在 CLI 中核对 /usage。");
+    return L("暂时无法获取 Kiro 额度，稍后会自动重试。");
+  },
 });
 
 export const sub2apiCard = providerQuotaCard({
@@ -320,6 +369,7 @@ function tokenAndQuotaCard(config: {
   visibleKey: string;
   tint: RGB;
   emptyHint: () => string;
+  quotaHint?: (quota: ProviderQuotaStat) => string | undefined;
 }): CardSpec {
   const statOf = (ctx: CardContext) => (ctx.usage[config.key] as TokenAndQuotaStat | undefined) ?? {};
   return {
@@ -338,6 +388,7 @@ function tokenAndQuotaCard(config: {
       const r = tokenRange(raw);
       const quota = stat.quota ?? EMPTY_QUOTA;
       const hasUsage = r.sessions > 0;
+      const quotaHint = config.quotaHint?.(quota) ?? (hasUsage ? undefined : config.emptyHint());
       return (
         <VStack>
           <CardHead title={config.name} tint={config.tint} sessions={r.sessions} />
@@ -361,13 +412,20 @@ function tokenAndQuotaCard(config: {
               {hasUsage && <ThinDivider />}
               <ProviderQuotaContent quota={quota} tint={config.tint} />
             </>
-          ) : (
-            !hasUsage && <SetupHint text={config.emptyHint()} />
+          ) : quotaHint && (
+            <>
+              {hasUsage && <ThinDivider />}
+              <SetupHint text={quotaHint} />
+            </>
           )}
         </VStack>
       );
     },
   };
+}
+
+function devinDesktopHint(): string {
+  return L("请打开一次 Devin 桌面端并登录，它会把套餐额度写入本地；") + L("Token 统计来自 Devin CLI 的会话库。");
 }
 
 export const devinCard = tokenAndQuotaCard({
@@ -376,7 +434,12 @@ export const devinCard = tokenAndQuotaCard({
   name: "Devin",
   visibleKey: "showDevin",
   tint: Theme.devin,
-  emptyHint: () => L("请打开一次 Devin 桌面端并登录，它会把套餐额度写入本地；") + L("Token 统计来自 Devin CLI 的会话库。"),
+  emptyHint: devinDesktopHint,
+  quotaHint: (quota) => {
+    if (quota.status === "cache_expired") return L("Devin 额度缓存已过期。请打开 Devin 桌面端刷新额度。");
+    if (quota.status === "desktop_cache_missing") return devinDesktopHint();
+    return undefined;
+  },
 });
 
 export const minimaxCard = tokenAndQuotaCard({
